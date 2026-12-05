@@ -28,29 +28,29 @@
 // -------------------------------------------------------------------------------------
 // Core Types & Constants
 // -------------------------------------------------------------------------------------
-typedef UINT32 NTSTATUS;
+typedef LONG NTSTATUS;
 typedef UINT64 POOL_FLAGS;
 
 #define MAXUSHORT                     0xFFFF
 #define MAXULONG                      0xFFFFFFFF
 
 #ifndef STATUS_SUCCESS
-#define STATUS_SUCCESS                0x00000000
+#define STATUS_SUCCESS                ((NTSTATUS)0x00000000L)
 #endif
 #ifndef STATUS_INSUFFICIENT_RESOURCES
-#define STATUS_INSUFFICIENT_RESOURCES 0xC000009A
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #endif
 #ifndef STATUS_QUOTA_EXCEEDED
-#define STATUS_QUOTA_EXCEEDED         0xC0000044
+#define STATUS_QUOTA_EXCEEDED         ((NTSTATUS)0xC0000044L)
 #endif
 #ifndef STATUS_INFO_LENGTH_MISMATCH
-#define STATUS_INFO_LENGTH_MISMATCH   0xC0000004
+#define STATUS_INFO_LENGTH_MISMATCH   ((NTSTATUS)0xC0000004L)
 #endif
 #ifndef STATUS_BUFFER_TOO_SMALL
-#define STATUS_BUFFER_TOO_SMALL       0xC0000023
+#define STATUS_BUFFER_TOO_SMALL       ((NTSTATUS)0xC0000023L)
 #endif
 #ifndef STATUS_OBJECT_NAME_EXISTS
-#define STATUS_OBJECT_NAME_EXISTS     0x40000000
+#define STATUS_OBJECT_NAME_EXISTS     ((NTSTATUS)0x40000000L)
 #endif
 
 #ifndef NT_SUCCESS
@@ -164,11 +164,31 @@ inline void RtlMoveMemory(_Out_writes_bytes_all_(Size) void*       Dest,
 }
 
 //--------------------------------------------------------------------------------
-// Converts a wide character to its uppercase equivalent.
+// Converts a wide character to its uppercase equivalent using the OS invariant
+// NLS table (matching kernel RtlUpcaseUnicodeChar).
 //--------------------------------------------------------------------------------
-inline WCHAR RtlUpcaseUnicodeChar(_In_ WCHAR Char) 
-{ 
-    return (WCHAR)std::towupper(Char); 
+inline WCHAR RtlUpcaseUnicodeChar(_In_ WCHAR Char)
+{
+    if (Char < 0x80)
+    {
+        return (Char >= L'a' && Char <= L'z') ? static_cast<WCHAR>(Char - (L'a' - L'A')) : Char;
+    }
+
+    WCHAR wchOut = Char;
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT,
+                      LCMAP_UPPERCASE,
+                      &Char,
+                      1,
+                      &wchOut,
+                      1,
+                      NULL,
+                      NULL,
+                      0) == 1)
+    {
+        return wchOut;
+    }
+
+    return Char;
 }
 
 //--------------------------------------------------------------------------------

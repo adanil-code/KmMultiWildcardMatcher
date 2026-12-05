@@ -774,6 +774,7 @@ BOOLEAN RunDynamicStarCacheCorrectnessTest(_In_ const TChar* __restrict pszPatFo
     {
         if (pMatch != NULL)   ExFreePoolWithTag(pMatch, TEST_POOL__TAG);
         if (pFooOnly != NULL) ExFreePoolWithTag(pFooOnly, TEST_POOL__TAG);
+
         return FALSE;
     }
 
@@ -1117,6 +1118,2446 @@ BOOLEAN RunLargeScaleHierarchyCorrectnessTest()
 }
 
 // -------------------------------------------------------------------------------------
+// Selects a narrow or wide string literal based on TChar at compile time.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+__forceinline const TChar* SelectStr(_In_z_ const char*    pszNarrow,
+                                     _In_z_ const wchar_t* pszWide) noexcept
+{
+    if constexpr (sizeof(TChar) == 1)
+    {
+        UNREFERENCED_PARAMETER(pszWide);
+        return reinterpret_cast<const TChar*>(pszNarrow);
+    }
+    else
+    {
+        UNREFERENCED_PARAMETER(pszNarrow);
+        return reinterpret_cast<const TChar*>(pszWide);
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// Case-folding helper mirroring KmWildcardNfa::UpcaseChar for the independent DP oracle.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+__forceinline TChar FuzzUpcaseChar(_In_ TChar ch) noexcept
+{
+    if constexpr (sizeof(TChar) == 1)
+    {
+        UCHAR uc = static_cast<UCHAR>(ch);
+        return (uc >= 'a' && uc <= 'z') ? static_cast<TChar>(uc - ('a' - 'A')) : ch;
+    }
+    else
+    {
+        USHORT us = static_cast<USHORT>(ch);
+        if (us < 0x80U)
+        {
+            return (us >= L'a' && us <= L'z') ? static_cast<TChar>(us - (L'a' - L'A')) : ch;
+        }
+
+        return static_cast<TChar>(RtlUpcaseUnicodeChar(static_cast<WCHAR>(ch)));
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// Helper filling a TChar buffer with cchRepeat copies of chFill and appending pszSuffix.
+// Returns total written character count (excluding null terminator).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+inline size_t BuildRepeatedPrefixString(_Out_writes_(cchCap) TChar* __restrict       pDst,
+                                        _In_                 size_t                  cchCap,
+                                        _In_                 TChar                   chFill,
+                                        _In_                 size_t                  cchRepeat,
+                                        _In_z_               const TChar* __restrict pszSuffix) noexcept
+{
+    size_t cchSuffix = KStringLength(pszSuffix);
+    size_t cchTotal  = cchRepeat + cchSuffix;
+    if (cchTotal + 1 > cchCap) [[unlikely]]
+    {
+        return 0;
+    }
+
+    for (size_t i = 0; i < cchRepeat; i++)
+    {
+        pDst[i] = chFill;
+    }
+
+    RtlCopyMemory(pDst + cchRepeat, pszSuffix, (cchSuffix + 1) * sizeof(TChar));
+    return cchTotal;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunPathSegmentLongSwarGuardsTest
+// Validates SCOPE_PATH_SEGMENT enforcement across trailing-'*' non-permanent early-exit,
+// long (>= 64-char) leading-'*' SwarFilter / Digraph skippers, mid-pattern dynamic
+// Word-0 skippers, and Path B (> 64 state words).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunPathSegmentLongSwarGuardsTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    TChar*           pBufA   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pBufB   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pBufC   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pBufA == NULL || pBufB == NULL || pBufC == NULL) [[unlikely]]
+    {
+        if (pBufC != NULL) ExFreePoolWithTag(pBufC, TEST_POOL__TAG);
+        if (pBufB != NULL) ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+        if (pBufA != NULL) ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+
+        return FALSE;
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    // Subtest A: Trailing '*' with SCOPE_PATH_SEGMENT must never enter permanent-accept early exit
+    {
+        const TChar* pszPrefix = SelectStr<TChar>("prefix\\", L"prefix\\");
+        const TChar* pszSub    = SelectStr<TChar>("prefix\\sub\\", L"prefix\\sub\\");
+        const TChar* pszExt    = SelectStr<TChar>(".txt", L".txt");
+
+        size_t cchPos = 0;
+        RtlCopyMemory(pBufA, pszPrefix, 7 * sizeof(TChar));
+        cchPos = 7;
+        for (size_t i = 0; i < 80; i++) pBufA[cchPos++] = static_cast<TChar>('a');
+        RtlCopyMemory(pBufA + cchPos, pszExt, 5 * sizeof(TChar));
+
+        RtlCopyMemory(pBufB, pszSub, 11 * sizeof(TChar));
+        cchPos = 11;
+        for (size_t i = 0; i < 80; i++) pBufB[cchPos++] = static_cast<TChar>('a');
+        RtlCopyMemory(pBufB + cchPos, pszExt, 5 * sizeof(TChar));
+
+        const PATTERN_RULE<TChar> Rules[] =
+        {
+            { SelectStr<TChar>("prefix\\*", L"prefix\\*"), 1, 0 }
+        };
+
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { SelectStr<TChar>("prefix\\", L"prefix\\"),               0, FALSE, 1, (1UL << 0), 8, 0UL,      "Trailing PathSeg * Empty Tail" },
+            { pBufA,                                                   0, FALSE, 1, (1UL << 0), 8, 0UL,      "Trailing PathSeg * Long Clean Tail" },
+            { SelectStr<TChar>("prefix\\dir/file.txt", L"prefix\\dir/file.txt"), 0, FALSE, 1, (1UL << 0), 8, 0UL, "Trailing PathSeg * Allows Forward Slash" },
+            { pBufB,                                                   0, FALSE, 0, 0,          8, MAXULONG, "Trailing PathSeg * Blocks Backslash (No Perm-Accept)" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, RTL_NUMBER_OF(Rules), Cases, RTL_NUMBER_OF(Cases), TRUE,
+                                                      "PathSegment Trailing-* Non-Permanent Guard");
+    }
+
+    // Subtest B: Long (>= 64-char) Leading-* SwarFilter & Digraph PathSegment Guards
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<TChar>('z'), 90, SelectStr<TChar>("delta_end", L"delta_end"));
+
+        for (size_t i = 0; i < 45; i++) pBufB[i] = static_cast<TChar>('z');
+        pBufB[45] = static_cast<TChar>('\\');
+        BuildRepeatedPrefixString(pBufB + 46, kBufCap - 46, static_cast<TChar>('z'), 45, SelectStr<TChar>("delta_end", L"delta_end"));
+
+        const PATTERN_RULE<TChar> FilterRules[] =
+        {
+            { SelectStr<TChar>("*alpha_end", L"*alpha_end"), 1, 0 },
+            { SelectStr<TChar>("*beta_end",  L"*beta_end"),  1, 1 },
+            { SelectStr<TChar>("*gamma_end", L"*gamma_end"), 1, 2 },
+            { SelectStr<TChar>("*delta_end", L"*delta_end"), 1, 3 }
+        };
+
+        const MATCH_EXPECTATION<TChar> FilterCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 3), 8, 3UL,      "PathSeg Leading-* SwarFilter Clean Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "PathSeg Leading-* SwarFilter Blocked By Slash" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(FilterRules, RTL_NUMBER_OF(FilterRules), FilterCases, RTL_NUMBER_OF(FilterCases), TRUE,
+                                                      "PathSegment Long Leading-* SwarFilter Guard");
+
+        const PATTERN_RULE<TChar> DigraphRules[] =
+        {
+            { SelectStr<TChar>("*delta_end", L"*delta_end"), 1, 0 }
+        };
+
+        const MATCH_EXPECTATION<TChar> DigraphCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "PathSeg Leading-* Digraph Clean Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "PathSeg Leading-* Digraph Blocked By Slash" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(DigraphRules, RTL_NUMBER_OF(DigraphRules), DigraphCases, RTL_NUMBER_OF(DigraphCases), TRUE,
+                                                      "PathSegment Long Leading-* Digraph Guard");
+    }
+
+    // Subtest C: Long (>= 64-char) Mid-Pattern Dynamic Word-0 PathSegment Guard
+    if (bOk)
+    {
+        auto BuildMidGap = [&](TChar* pDst, BOOLEAN bSlashInFirstGap, BOOLEAN bSlashInSecondGap)
+        {
+            const TChar* pszHead = SelectStr<TChar>("head_", L"head_");
+            const TChar* pszMid  = SelectStr<TChar>("_mid_", L"_mid_");
+            const TChar* pszTail = SelectStr<TChar>("_tail", L"_tail");
+
+            size_t cch = 0;
+            RtlCopyMemory(pDst + cch, pszHead, 5 * sizeof(TChar));
+            cch += 5;
+
+            for (size_t i = 0; i < 80; i++)
+            {
+                pDst[cch++] = (bSlashInFirstGap && i == 40) ? static_cast<TChar>('\\') : static_cast<TChar>('x');
+            }
+
+            RtlCopyMemory(pDst + cch, pszMid, 5 * sizeof(TChar));
+            cch += 5;
+
+            for (size_t i = 0; i < 80; i++)
+            {
+                pDst[cch++] = (bSlashInSecondGap && i == 40) ? static_cast<TChar>('\\') : static_cast<TChar>('y');
+            }
+
+            RtlCopyMemory(pDst + cch, pszTail, 6 * sizeof(TChar));
+        };
+
+        BuildMidGap(pBufA, FALSE, FALSE);
+        BuildMidGap(pBufB, TRUE,  FALSE);
+        BuildMidGap(pBufC, FALSE, TRUE);
+
+        const PATTERN_RULE<TChar> MidRules[] =
+        {
+            { SelectStr<TChar>("head_*_mid_*_tail", L"head_*_mid_*_tail"), 1, 0 }
+        };
+
+        const MATCH_EXPECTATION<TChar> MidCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "PathSeg Mid-* Dynamic Clean Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "PathSeg Mid-* Dynamic Slash In Gap 1" },
+            { pBufC, 0, FALSE, 0, 0,          8, MAXULONG, "PathSeg Mid-* Dynamic Slash In Gap 2" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(MidRules, RTL_NUMBER_OF(MidRules), MidCases, RTL_NUMBER_OF(MidCases), TRUE,
+                                                      "PathSegment Mid-Pattern Dynamic Word-0 Guard");
+    }
+
+    // Subtest D: Path B (> 64 state words: 600 rules -> 9,068 states = 142 words) SCOPE_PATH_SEGMENT
+    if (bOk)
+    {
+        KmWildcardNfa<PatternContext, TChar> NfaPathB(TRUE);
+
+        for (ULONG i = 0; i < 600; i++)
+        {
+            if constexpr (sizeof(TChar) == 1)
+            {
+                sprintf_s(reinterpret_cast<char*>(pBufA), kBufCap, "P%04u_\\*\\tail_%04u", static_cast<unsigned int>(i), static_cast<unsigned int>(i));
+            }
+            else
+            {
+                swprintf_s(reinterpret_cast<wchar_t*>(pBufA), kBufCap, L"P%04u_\\*\\tail_%04u", static_cast<unsigned int>(i), static_cast<unsigned int>(i));
+            }
+
+            PatternContext ctx = { i };
+            if (!NT_SUCCESS(NfaPathB.AddPattern(pBufA, KStringLength(pBufA), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_PATH_SEGMENT, ctx))) [[unlikely]]
+            {
+                bOk = FALSE;
+                break;
+            }
+        }
+
+        if (bOk && !NT_SUCCESS(NfaPathB.Compile())) [[unlikely]]
+        {
+            bOk = FALSE;
+        }
+
+        if (bOk)
+        {
+            const TChar*   pszHit  = SelectStr<TChar>("p0321_\\segment\\tail_0321",   L"p0321_\\segment\\tail_0321");
+            const TChar*   pszMiss = SelectStr<TChar>("p0321_\\seg1\\seg2\\tail_0321", L"p0321_\\seg1\\seg2\\tail_0321");
+            PatternContext ResAll[4];
+            PatternContext ResFirst = { MAXULONG };
+            ULONG          ulCount  = 0;
+
+            BOOLEAN bHitAll    = NfaPathB.MatchAll(pszHit, KStringLength(pszHit), ResAll, 4, &ulCount);
+            BOOLEAN bHitFirst  = NfaPathB.MatchFirst(pszHit, KStringLength(pszHit), &ResFirst);
+            BOOLEAN bMissAll   = NfaPathB.MatchAll(pszMiss, KStringLength(pszMiss), ResAll, 4, &ulCount);
+            BOOLEAN bMissFirst = NfaPathB.MatchFirst(pszMiss, KStringLength(pszMiss), &ResFirst);
+
+            if (!bHitAll || !bHitFirst || ResAll[0].ulPatternId != 321UL || ResFirst.ulPatternId != 321UL ||
+                bMissAll || bMissFirst || ulCount != 0) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: Path B SCOPE_PATH_SEGMENT Enforcement\n");
+                bOk = FALSE;
+            }
+            else
+            {
+                LOG_INFO("[NFA_TEST] [+] PASS: Path B SCOPE_PATH_SEGMENT Enforcement\n");
+            }
+        }
+    }
+
+    ExFreePoolWithTag(pBufC, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunEscapeLongSwarDecoyTest
+// Validates '|' escape sequences across long (>= 64-char) SWAR fast paths (root prefix,
+// mid-Trie Radix, digraph, NextLut, DualBroadcast, SwarFilter) with '\\' (0x5C) vs
+// '|' (0x7C) bit-5 decoys under case-insensitive mode (0x5C | 0x20 == 0x7C).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunEscapeLongSwarDecoyTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    TChar*           pPatA   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pPatB   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxtA   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxtB   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxtC   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxtD   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pPatA == NULL || pPatB == NULL || pTxtA == NULL || pTxtB == NULL || pTxtC == NULL || pTxtD == NULL) [[unlikely]]
+    {
+        if (pTxtD != NULL) ExFreePoolWithTag(pTxtD, TEST_POOL__TAG);
+        if (pTxtC != NULL) ExFreePoolWithTag(pTxtC, TEST_POOL__TAG);
+        if (pTxtB != NULL) ExFreePoolWithTag(pTxtB, TEST_POOL__TAG);
+        if (pTxtA != NULL) ExFreePoolWithTag(pTxtA, TEST_POOL__TAG);
+        if (pPatB != NULL) ExFreePoolWithTag(pPatB, TEST_POOL__TAG);
+        if (pPatA != NULL) ExFreePoolWithTag(pPatA, TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    // 1. Shared Root Prefix (> 64 chars) with |*|?|| and bit-5 '\' decoy
+    {
+        size_t cch = 0;
+        RtlCopyMemory(pPatA, SelectStr<TChar>("prefix_", L"prefix_"), 7 * sizeof(TChar));
+        cch = 7;
+        for (size_t i = 0; i < 30; i++) pPatA[cch++] = static_cast<TChar>('a');
+        RtlCopyMemory(pPatA + cch, SelectStr<TChar>("|*|?||", L"|*|?||"), 6 * sizeof(TChar));
+        cch += 6;
+        for (size_t i = 0; i < 30; i++) pPatA[cch++] = static_cast<TChar>('b');
+        pPatA[cch++] = static_cast<TChar>('*');
+        pPatA[cch]   = static_cast<TChar>('\0');
+
+        auto BuildRootInput = [&](TChar* pDst, const char* pszMidA, const wchar_t* pszMidW)
+        {
+            size_t pos = 0;
+            RtlCopyMemory(pDst, SelectStr<TChar>("PREFIX_", L"PREFIX_"), 7 * sizeof(TChar));
+            pos = 7;
+            for (size_t i = 0; i < 30; i++) pDst[pos++] = static_cast<TChar>('A');
+            RtlCopyMemory(pDst + pos, SelectStr<TChar>(pszMidA, pszMidW), 3 * sizeof(TChar));
+            pos += 3;
+            for (size_t i = 0; i < 30; i++) pDst[pos++] = static_cast<TChar>('B');
+            RtlCopyMemory(pDst + pos, SelectStr<TChar>("_tail", L"_tail"), 6 * sizeof(TChar));
+        };
+
+        BuildRootInput(pTxtA, "*?|",  L"*?|");
+        BuildRootInput(pTxtB, "x?|",  L"x?|");
+        BuildRootInput(pTxtC, "*?\\", L"*?\\");
+
+        const PATTERN_RULE<TChar>      Rules[] = { { pPatA, 0, 0 } };
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Root Prefix >64 Escaped Match" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Root Prefix >64 Escaped * Mismatch" },
+            { pTxtC, 0, FALSE, 0, 0,          8, MAXULONG, "Root Prefix >64 Bit-5 '\\' vs '|' Decoy Miss" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, 1, Cases, RTL_NUMBER_OF(Cases), TRUE,
+                                                      "Escaped SWAR Root Prefix (>64) + Bit-5 Decoy");
+    }
+
+    // 2. Mid-Trie Radix Chains with |*|?|| and bit-5 '\' decoy
+    if (bOk)
+    {
+        auto BuildRadixPat = [&](TChar* pDst, TChar chLead, TChar chFill)
+        {
+            pDst[0] = chLead;
+            pDst[1] = static_cast<TChar>('_');
+            for (size_t i = 0; i < 32; i++)
+            {
+                pDst[2 + i] = chFill;
+            }
+
+            RtlCopyMemory(pDst + 34, SelectStr<TChar>("|*|?||_end", L"|*|?||_end"), 11 * sizeof(TChar));
+        };
+
+        auto BuildRadixTxt = [&](TChar* pDst, const char* pszMidA, const wchar_t* pszMidW)
+        {
+            pDst[0] = static_cast<TChar>('A');
+            pDst[1] = static_cast<TChar>('_');
+            for (size_t i = 0; i < 32; i++)
+            {
+                pDst[2 + i] = static_cast<TChar>('M');
+            }
+
+            RtlCopyMemory(pDst + 34, SelectStr<TChar>(pszMidA, pszMidW), 8 * sizeof(TChar));
+        };
+
+        BuildRadixPat(pPatA, static_cast<TChar>('a'), static_cast<TChar>('m'));
+        BuildRadixPat(pPatB, static_cast<TChar>('b'), static_cast<TChar>('n'));
+        BuildRadixTxt(pTxtA, "*?|_END",  L"*?|_END");
+        BuildRadixTxt(pTxtB, "*x|_END",  L"*x|_END");
+        BuildRadixTxt(pTxtC, "*?\\_END", L"*?\\_END");
+
+        const PATTERN_RULE<TChar>      Rules[] = { { pPatA, 0, 0 }, { pPatB, 0, 1 } };
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Radix Escaped Match" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Radix Escaped ? Mismatch" },
+            { pTxtC, 0, FALSE, 0, 0,          8, MAXULONG, "Radix Bit-5 '\\' vs '|' Decoy Miss" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, 2, Cases, RTL_NUMBER_OF(Cases), TRUE,
+                                                      "Escaped Mid-Trie Radix + Bit-5 Decoy");
+    }
+
+    // 3. Root '*' Digraph (*||end with 90 '\' decoys, and *|*end)
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pTxtA, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("|END",  L"|END"));
+        BuildRepeatedPrefixString(pTxtB, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("\\END", L"\\END"));
+
+        const PATTERN_RULE<TChar>      PipeRules[] = { { SelectStr<TChar>("*||end", L"*||end"), 0, 0 } };
+        const MATCH_EXPECTATION<TChar> PipeCases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Digraph *||end Past 90 '\\' Decoys" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Digraph *||end Rejects '\\' Bit-5 Decoy" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(PipeRules, 1, PipeCases, 2, TRUE,
+                                                      "Escaped Digraph (*||end) Bit-5 Decoy");
+
+        BuildRepeatedPrefixString(pTxtA, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("*END", L"*END"));
+        BuildRepeatedPrefixString(pTxtB, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("xEND", L"xEND"));
+
+        const PATTERN_RULE<TChar>      StarRules[] = { { SelectStr<TChar>("*|*end", L"*|*end"), 0, 0 } };
+        const MATCH_EXPECTATION<TChar> StarCases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Digraph *|*end Match" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Digraph *|*end Rejects Non-*" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(StarRules, 1, StarCases, 2, TRUE,
+                                                      "Escaped Digraph (*|*end)");
+    }
+
+    // 4. NextLut (*|*a_end, *|*b_end) & DualBroadcast (*|*end, *|?end)
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pTxtA, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("*c*B_END", L"*c*B_END"));
+        BuildRepeatedPrefixString(pTxtB, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("*c_END",   L"*c_END"));
+
+        const PATTERN_RULE<TChar> NextLutRules[] =
+        {
+            { SelectStr<TChar>("*|*a_end", L"*|*a_end"), 0, 0 },
+            { SelectStr<TChar>("*|*b_end", L"*|*b_end"), 0, 1 }
+        };
+        const MATCH_EXPECTATION<TChar> NextLutCases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "Escaped NextLut Match" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Escaped NextLut Miss" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(NextLutRules, 2, NextLutCases, 2, TRUE,
+                                                      "Escaped NextLut (*|*a_end / *|*b_end)");
+
+        BuildRepeatedPrefixString(pTxtA, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("?END", L"?END"));
+        BuildRepeatedPrefixString(pTxtB, kBufCap, static_cast<TChar>('q'), 90, SelectStr<TChar>("xEND", L"xEND"));
+
+        const PATTERN_RULE<TChar> DualRules[] =
+        {
+            { SelectStr<TChar>("*|*end", L"*|*end"), 0, 0 },
+            { SelectStr<TChar>("*|?end", L"*|?end"), 0, 1 }
+        };
+        const MATCH_EXPECTATION<TChar> DualCases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "Escaped DualBroadcast Match" },
+            { pTxtB, 0, FALSE, 0, 0,          8, MAXULONG, "Escaped DualBroadcast Miss" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(DualRules, 2, DualCases, 2, TRUE,
+                                                      "Escaped DualBroadcast (*|*end / *|?end)");
+    }
+
+    // 5. SwarFilter (*|*end, *|?end, *||end, *alpha_end) with 90 '\' decoys
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pTxtA, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("|END",  L"|END"));
+        BuildRepeatedPrefixString(pTxtB, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("*END",  L"*END"));
+        BuildRepeatedPrefixString(pTxtC, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("?END",  L"?END"));
+        BuildRepeatedPrefixString(pTxtD, kBufCap, static_cast<TChar>('\\'), 90, SelectStr<TChar>("\\END", L"\\END"));
+
+        const PATTERN_RULE<TChar> SwarRules[] =
+        {
+            { SelectStr<TChar>("*|*end",     L"*|*end"),     0, 0 },
+            { SelectStr<TChar>("*|?end",     L"*|?end"),     0, 1 },
+            { SelectStr<TChar>("*||end",     L"*||end"),     0, 2 },
+            { SelectStr<TChar>("*alpha_end", L"*alpha_end"), 0, 3 }
+        };
+        const MATCH_EXPECTATION<TChar> SwarCases[] =
+        {
+            { pTxtA, 0, FALSE, 1, (1UL << 2), 8, 2UL,      "Escaped SwarFilter Match *||end" },
+            { pTxtB, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Escaped SwarFilter Match *|*end" },
+            { pTxtC, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "Escaped SwarFilter Match *|?end" },
+            { pTxtD, 0, FALSE, 0, 0,          8, MAXULONG, "Escaped SwarFilter Rejects '\\' Bit-5 Decoy" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(SwarRules, 4, SwarCases, 4, TRUE,
+                                                      "Escaped SwarFilter + Bit-5 Decoy");
+    }
+
+    ExFreePoolWithTag(pTxtD, TEST_POOL__TAG);
+    ExFreePoolWithTag(pTxtC, TEST_POOL__TAG);
+    ExFreePoolWithTag(pTxtB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pTxtA, TEST_POOL__TAG);
+    ExFreePoolWithTag(pPatB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pPatA, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunDynamicStarCacheExtendedTest
+// Validates multi-branch permanent-star subsumption, non-subsumed sibling branch
+// preservation (ucDomWord0StarBit), and co-active '?' inside dynamic Word-0 skipping.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunDynamicStarCacheExtendedTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    TChar*           pBufA   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pBufB   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pBufC   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pBufA == NULL || pBufB == NULL || pBufC == NULL) [[unlikely]]
+    {
+        if (pBufC != NULL) ExFreePoolWithTag(pBufC, TEST_POOL__TAG);
+        if (pBufB != NULL) ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+        if (pBufA != NULL) ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    // Part 1: Multi-Branch Subsumed Chain
+    {
+        size_t cch = BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<TChar>('x'), 70, SelectStr<TChar>(" allocation ", L" allocation "));
+        BuildRepeatedPrefixString(pBufA + cch, kBufCap - cch, static_cast<TChar>('y'), 70, SelectStr<TChar>(" allocation 42 efficiently", L" allocation 42 efficiently"));
+
+        const PATTERN_RULE<TChar> Rules[] =
+        {
+            { SelectStr<TChar>("*allocation*0*",  L"*allocation*0*"),  0, 0 },
+            { SelectStr<TChar>("*allocation*4*",  L"*allocation*4*"),  0, 1 },
+            { SelectStr<TChar>("*allocation*42*", L"*allocation*42*"), 0, 2 },
+            { SelectStr<TChar>("*allocation*2*",  L"*allocation*2*"),  0, 3 },
+            { SelectStr<TChar>("*allocation*",    L"*allocation*"),    0, 4 }
+        };
+
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pBufA, 0, FALSE, 4, (1UL << 1) | (1UL << 2) | (1UL << 3) | (1UL << 4), 8, MAXULONG, "Multi-Branch Subsumed Chain" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, RTL_NUMBER_OF(Rules), Cases, 1, TRUE,
+                                                      "Dynamic Word-0 Multi-Branch Subsumption");
+    }
+
+    // Part 2: Non-Subsumed Sibling Branch Preservation (*allocated must survive *allocation*)
+    if (bOk)
+    {
+        size_t cch = BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<TChar>('x'), 70, SelectStr<TChar>(" allocation ", L" allocation "));
+        BuildRepeatedPrefixString(pBufA + cch, kBufCap - cch, static_cast<TChar>('y'), 80, SelectStr<TChar>(" allocated", L" allocated"));
+
+        const PATTERN_RULE<TChar> Rules[] =
+        {
+            { SelectStr<TChar>("*allocation*0*", L"*allocation*0*"), 0, 0 },
+            { SelectStr<TChar>("*allocation*",   L"*allocation*"),   0, 1 },
+            { SelectStr<TChar>("*allocated",     L"*allocated"),     0, 2 }
+        };
+
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pBufA, 0, FALSE, 2, (1UL << 1) | (1UL << 2), 8, MAXULONG, "Non-Subsumed Sibling *allocated Preserved" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, RTL_NUMBER_OF(Rules), Cases, 1, TRUE,
+                                                      "Dynamic Word-0 Non-Subsumed Sibling Preservation");
+    }
+
+    // Part 3: Co-Active '?' Inside Dynamic Word-0 Skip (*foo*?bar)
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<TChar>('x'), 70, SelectStr<TChar>("foobar",  L"foobar"));
+        BuildRepeatedPrefixString(pBufB, kBufCap, static_cast<TChar>('x'), 70, SelectStr<TChar>("fooXbar", L"fooXbar"));
+        size_t cch = BuildRepeatedPrefixString(pBufC, kBufCap, static_cast<TChar>('x'), 70, SelectStr<TChar>("foo", L"foo"));
+        BuildRepeatedPrefixString(pBufC + cch, kBufCap - cch, static_cast<TChar>('y'), 80, SelectStr<TChar>("bar", L"bar"));
+
+        const PATTERN_RULE<TChar> Rules[] =
+        {
+            { SelectStr<TChar>("*foo*?bar", L"*foo*?bar"), 0, 0 }
+        };
+
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pBufA, 0, FALSE, 0, 0,          8, MAXULONG, "Co-Active ? Rejects 0-Char Gap" },
+            { pBufB, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Co-Active ? Matches 1-Char Gap" },
+            { pBufC, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Co-Active ? Matches 80-Char Dynamic Gap" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(Rules, 1, Cases, RTL_NUMBER_OF(Cases), TRUE,
+                                                      "Dynamic Word-0 Co-Active '?' (*foo*?bar)");
+    }
+
+    ExFreePoolWithTag(pBufC, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunRadixOverflowTargetsTest
+// Validates multi-word endNode overflow targets (usExtraCount > 0 in LITERAL_RUN_DESC::EndInst)
+// under both CS (75 distinct printable ASCII chars) and CI (65 distinct case-folded
+// printable ASCII chars), with a disjoint sibling keeping ulPrefixLength == 0.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunRadixOverflowTargetsTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    auto RunMode = [&](BOOLEAN bCaseInsensitive, ULONG ulTargetCount) -> BOOLEAN
+    {
+        KmWildcardNfa<PatternContext, TChar> Nfa(bCaseInsensitive);
+        TChar                                szBuf[64];
+        TChar                                chMap[80];
+        ULONG                                ulAdded   = 0;
+        const TChar*                         pszPrefix = SelectStr<TChar>("a_radix_overflow_chain_0123456789_", L"a_radix_overflow_chain_0123456789_");
+        size_t                               cchPrefix = KStringLength(pszPrefix);
+
+        RtlCopyMemory(szBuf, pszPrefix, cchPrefix * sizeof(TChar));
+        szBuf[cchPrefix + 1] = static_cast<TChar>('\0');
+
+        for (ULONG c = 0x20UL; c < 0x7EUL && ulAdded < ulTargetCount; c++)
+        {
+            if (c == '*' || c == '?' || c == '|')
+            {
+                continue;
+            }
+
+            if (bCaseInsensitive && c >= 'a' && c <= 'z')
+            {
+                continue;
+            }
+
+            TChar ch         = static_cast<TChar>(c);
+            szBuf[cchPrefix] = ch;
+            chMap[ulAdded]   = ch;
+
+            PatternContext ctx = { ulAdded };
+            if (!NT_SUCCESS(Nfa.AddPattern(szBuf, cchPrefix + 1, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx))) [[unlikely]]
+            {
+                return FALSE;
+            }
+
+            ulAdded++;
+        }
+
+        if (ulAdded != ulTargetCount) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        const TChar*   pszDisjoint = SelectStr<TChar>("b_disjoint_0123456789", L"b_disjoint_0123456789");
+        PatternContext ctxDisjoint = { 999UL };
+        if (!NT_SUCCESS(Nfa.AddPattern(pszDisjoint, KStringLength(pszDisjoint), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctxDisjoint)) ||
+            !NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        for (ULONG i = 0; i < ulAdded; i++)
+        {
+            szBuf[cchPrefix] = chMap[i];
+
+            PatternContext ResAll[4];
+            PatternContext ResFirst = { MAXULONG };
+            ULONG          ulCount  = 0;
+
+            if (!Nfa.MatchAll(szBuf, cchPrefix + 1, ResAll, 4, &ulCount) ||
+                ulCount != 1 || ResAll[0].ulPatternId != i ||
+                !Nfa.MatchFirst(szBuf, cchPrefix + 1, &ResFirst) ||
+                ResFirst.ulPatternId != i) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: Radix Overflow Target Mismatch (CI=%d, ID=%u)\n", bCaseInsensitive, i);
+                return FALSE;
+            }
+        }
+
+        // '~' (0x7E) was excluded above and must miss
+        szBuf[cchPrefix] = static_cast<TChar>('~');
+        PatternContext ResMiss  = { 0xCAFEBABEUL };
+        ULONG          ulMissCt = 0xFFFFFFFFUL;
+        if (Nfa.MatchFirst(szBuf, cchPrefix + 1, &ResMiss) ||
+            ResMiss.ulPatternId != 0xCAFEBABEUL ||
+            Nfa.MatchAll(szBuf, cchPrefix + 1, &ResMiss, 1, &ulMissCt) ||
+            ulMissCt != 0) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Radix Overflow Target Miss Check (CI=%d)\n", bCaseInsensitive);
+            return FALSE;
+        }
+
+        return TRUE;
+    };
+
+    if (!RunMode(FALSE, 75UL) || !RunMode(TRUE, 65UL)) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    LOG_INFO("[NFA_TEST] [+] PASS: Radix Multi-Word Overflow Targets (CS=75, CI=65)\n");
+    return TRUE;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunLeadingAnyCap63And64Test
+// Validates leading-'?' stripping right at MAX_STRIPPED_LEADING_ANY (63) and fallback
+// to in-Trie Op::Any at 64.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunLeadingAnyCap63And64Test()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 128;
+    TChar*           pPat    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pHit    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pShort  = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pLong   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pPat == NULL || pHit == NULL || pShort == NULL || pLong == NULL) [[unlikely]]
+    {
+        if (pLong  != NULL) ExFreePoolWithTag(pLong,  TEST_POOL__TAG);
+        if (pShort != NULL) ExFreePoolWithTag(pShort, TEST_POOL__TAG);
+        if (pHit   != NULL) ExFreePoolWithTag(pHit,   TEST_POOL__TAG);
+        if (pPat   != NULL) ExFreePoolWithTag(pPat,   TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    auto RunCap = [&](size_t cchQ, const char* pszPatSuffixA, const wchar_t* pszPatSuffixW, const char* pszTxtSuffixA, const wchar_t* pszTxtSuffixW, const char* pszLabel) -> BOOLEAN
+    {
+        BuildRepeatedPrefixString(pPat,   kBufCap, static_cast<TChar>('?'), cchQ,     SelectStr<TChar>(pszPatSuffixA, pszPatSuffixW));
+        BuildRepeatedPrefixString(pHit,   kBufCap, static_cast<TChar>('x'), cchQ,     SelectStr<TChar>(pszTxtSuffixA, pszTxtSuffixW));
+        BuildRepeatedPrefixString(pShort, kBufCap, static_cast<TChar>('x'), cchQ - 1, SelectStr<TChar>(pszTxtSuffixA, pszTxtSuffixW));
+        BuildRepeatedPrefixString(pLong,  kBufCap, static_cast<TChar>('x'), cchQ + 1, SelectStr<TChar>(pszTxtSuffixA, pszTxtSuffixW));
+
+        const PATTERN_RULE<TChar>      Rules[] = { { pPat, 0, 0 } };
+        const MATCH_EXPECTATION<TChar> Cases[] =
+        {
+            { pHit,   0, FALSE, 1, (1UL << 0), 8, 0UL,      "Exact Leading-? Depth Match" },
+            { pShort, 0, FALSE, 0, 0,          8, MAXULONG, "Leading-? Depth - 1 Miss" },
+            { pLong,  0, FALSE, 0, 0,          8, MAXULONG, "Leading-? Depth + 1 Miss" }
+        };
+
+        return RunRuleSetCorrectnessTest<TChar>(Rules, 1, Cases, RTL_NUMBER_OF(Cases), TRUE, pszLabel);
+    };
+
+    BOOLEAN bOk = RunCap(63, "end_63", L"end_63", "END_63", L"END_63", "Leading-? Cap Boundary (k == 63 Stripped)") &&
+                  RunCap(64, "end_64", L"end_64", "END_64", L"END_64", "Leading-? Cap Fallback (k == 64 In-Trie)");
+
+    ExFreePoolWithTag(pLong,  TEST_POOL__TAG);
+    ExFreePoolWithTag(pShort, TEST_POOL__TAG);
+    ExFreePoolWithTag(pHit,   TEST_POOL__TAG);
+    ExFreePoolWithTag(pPat,   TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunExactTierBoundaryParityTest
+// Validates exact execution parity across both internal VM tier boundaries:
+//   - 1,024 vs 1,025 states (16-word small Path A vs 64-word Path A)
+//   - 4,096 vs 4,097 states (64-word Path A vs 65-word Path B ulSuperMask)
+// Stem {"b_hit_target", "b_hit_*", "b*hit_target"} = 26 non-root states (and 'b' has
+// Op::Star child suppressing Radix), so adding "b" + (N - 27)*'p' yields exact N states.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunExactTierBoundaryParityTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kMaxPadCap = 4200;
+    TChar*           pPadA      = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kMaxPadCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pPadB      = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kMaxPadCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pPadA == NULL || pPadB == NULL) [[unlikely]]
+    {
+        if (pPadB != NULL) ExFreePoolWithTag(pPadB, TEST_POOL__TAG);
+        if (pPadA != NULL) ExFreePoolWithTag(pPadA, TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    auto RunPair = [&](ULONG ulStatesA, ULONG ulStatesB, const char* pszLabel) -> BOOLEAN
+    {
+        if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        KmWildcardNfa<PatternContext, TChar> NfaA(TRUE);
+        KmWildcardNfa<PatternContext, TChar> NfaB(TRUE);
+
+        const TChar* pszStem[3] =
+        {
+            SelectStr<TChar>("b_hit_target", L"b_hit_target"),
+            SelectStr<TChar>("b_hit_*",      L"b_hit_*"),
+            SelectStr<TChar>("b*hit_target", L"b*hit_target")
+        };
+
+        for (ULONG i = 0; i < 3; i++)
+        {
+            PatternContext ctx = { i };
+            if (!NT_SUCCESS(NfaA.AddPattern(pszStem[i], KStringLength(pszStem[i]), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx)) ||
+                !NT_SUCCESS(NfaB.AddPattern(pszStem[i], KStringLength(pszStem[i]), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx))) [[unlikely]]
+            {
+                return FALSE;
+            }
+        }
+
+        auto BuildPad = [](TChar* pBuf, ULONG ulTotalStates) -> size_t
+        {
+            size_t cchP = static_cast<size_t>(ulTotalStates - 27UL);
+            pBuf[0] = static_cast<TChar>('b');
+            for (size_t i = 0; i < cchP; i++)
+            {
+                pBuf[1 + i] = static_cast<TChar>('p');
+            }
+
+            pBuf[1 + cchP] = static_cast<TChar>('\0');
+            return 1 + cchP;
+        };
+
+        size_t         cchPadA = BuildPad(pPadA, ulStatesA);
+        size_t         cchPadB = BuildPad(pPadB, ulStatesB);
+        PatternContext ctxPad  = { 3UL };
+
+        if (!NT_SUCCESS(NfaA.AddPattern(pPadA, cchPadA, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctxPad)) ||
+            !NT_SUCCESS(NfaB.AddPattern(pPadB, cchPadB, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctxPad)) ||
+            !NT_SUCCESS(NfaA.Compile()) ||
+            !NT_SUCCESS(NfaB.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        struct PROBE
+        {
+            const TChar* pszText;
+            ULONG        ulExpectedCount;
+            ULONG        ulExpectedMask;
+        };
+
+        const PROBE Probes[] =
+        {
+            { SelectStr<TChar>("b_hit_target",   L"b_hit_target"),   3, (1UL << 0) | (1UL << 1) | (1UL << 2) },
+            { SelectStr<TChar>("b_hit_other",    L"b_hit_other"),    1, (1UL << 1) },
+            { SelectStr<TChar>("bxxxHIT_TARGET", L"bxxxHIT_TARGET"), 1, (1UL << 2) },
+            { SelectStr<TChar>("nomatch",        L"nomatch"),        0, 0 },
+            { SelectStr<TChar>("",               L""),               0, 0 }
+        };
+
+        for (ULONG p = 0; p < RTL_NUMBER_OF(Probes); p++)
+        {
+            size_t         cchLen = KStringLength(Probes[p].pszText);
+            PatternContext ResAllA[4];
+            PatternContext ResAllB[4];
+            PatternContext ResFirstA = { 0xCAFEBABEUL };
+            PatternContext ResFirstB = { 0xCAFEBABEUL };
+            ULONG          ulCntA    = 0xFFFFFFFFUL;
+            ULONG          ulCntB    = 0xFFFFFFFFUL;
+
+            BOOLEAN bAllA   = NfaA.MatchAll(Probes[p].pszText, cchLen, ResAllA, 4, &ulCntA);
+            BOOLEAN bAllB   = NfaB.MatchAll(Probes[p].pszText, cchLen, ResAllB, 4, &ulCntB);
+            BOOLEAN bFirstA = NfaA.MatchFirst(Probes[p].pszText, cchLen, &ResFirstA);
+            BOOLEAN bFirstB = NfaB.MatchFirst(Probes[p].pszText, cchLen, &ResFirstB);
+
+            BOOLEAN bExpect = (Probes[p].ulExpectedCount > 0) ? TRUE : FALSE;
+            if (bAllA != bExpect || bAllB != bExpect || ulCntA != Probes[p].ulExpectedCount || ulCntB != Probes[p].ulExpectedCount ||
+                bFirstA != bExpect || bFirstB != bExpect || ResFirstA.ulPatternId != ResFirstB.ulPatternId) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: %s Parity Probe %u\n", pszLabel, p);
+                return FALSE;
+            }
+
+            ULONG ulMaskA = 0;
+            ULONG ulMaskB = 0;
+            for (ULONG k = 0; k < ulCntA; k++)
+            {
+                ulMaskA |= (1UL << ResAllA[k].ulPatternId);
+                ulMaskB |= (1UL << ResAllB[k].ulPatternId);
+            }
+
+            if (ulMaskA != Probes[p].ulExpectedMask || ulMaskB != Probes[p].ulExpectedMask) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: %s Mask Mismatch Probe %u\n", pszLabel, p);
+                return FALSE;
+            }
+        }
+
+        // Verify each engine matches its exact padded literal and rejects a 1-char tail mutation
+        auto VerifyPad = [&](KmWildcardNfa<PatternContext, TChar>& rNfa, TChar* pBuf, size_t cchLen) -> BOOLEAN
+        {
+            PatternContext ResAll[2];
+            PatternContext ResFirst = { MAXULONG };
+            ULONG          ulCount  = 0;
+
+            if (!rNfa.MatchAll(pBuf, cchLen, ResAll, 2, &ulCount) || ulCount != 1 || ResAll[0].ulPatternId != 3UL ||
+                !rNfa.MatchFirst(pBuf, cchLen, &ResFirst) || ResFirst.ulPatternId != 3UL) [[unlikely]]
+            {
+                return FALSE;
+            }
+
+            pBuf[cchLen - 1] = static_cast<TChar>('q');
+            if (rNfa.MatchAll(pBuf, cchLen, ResAll, 2, &ulCount) || ulCount != 0 ||
+                rNfa.MatchFirst(pBuf, cchLen, &ResFirst)) [[unlikely]]
+            {
+                return FALSE;
+            }
+
+            return TRUE;
+        };
+
+        if (!VerifyPad(NfaA, pPadA, cchPadA) || !VerifyPad(NfaB, pPadB, cchPadB)) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: %s Full Padded Tail Verification\n", pszLabel);
+            return FALSE;
+        }
+
+        LOG_INFO("[NFA_TEST] [+] PASS: %s\n", pszLabel);
+        return TRUE;
+    };
+
+    BOOLEAN bOk = RunPair(1024UL, 1025UL, "Exact Tier Boundary Parity (1,024 vs 1,025 States)") &&
+                  RunPair(4096UL, 4097UL, "Exact Tier Boundary Parity (4,096 vs 4,097 States)");
+
+    ExFreePoolWithTag(pPadB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pPadA, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunSwarLengthsAndRedosTest
+// Validates progressive SWAR prefix lengths (2, 4, 7, 16, 65 chars) and linear-time
+// ReDoS immunity against 16 interleaved wildcards over 200 repeated characters.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunSwarLengthsAndRedosTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    TChar*           pPat65  = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxt71  = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    TChar*           pTxtMut = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pPat65 == NULL || pTxt71 == NULL || pTxtMut == NULL) [[unlikely]]
+    {
+        if (pTxtMut != NULL) ExFreePoolWithTag(pTxtMut, TEST_POOL__TAG);
+        if (pTxt71  != NULL) ExFreePoolWithTag(pTxt71,  TEST_POOL__TAG);
+        if (pPat65  != NULL) ExFreePoolWithTag(pPat65,  TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    // Build 71-char deterministic text starting with "abcdefghijklmnop..."
+    const TChar* pszAlpha = SelectStr<TChar>("abcdefghijklmnopqrstuvwxyz0123456789", L"abcdefghijklmnopqrstuvwxyz0123456789");
+    for (size_t i = 0; i < 71; i++)
+    {
+        pTxt71[i] = pszAlpha[i % 36];
+    }
+
+    pTxt71[71] = static_cast<TChar>('\0');
+
+    RtlCopyMemory(pPat65, pTxt71, 65 * sizeof(TChar));
+    pPat65[65] = static_cast<TChar>('*');
+    pPat65[66] = static_cast<TChar>('\0');
+
+    RtlCopyMemory(pTxtMut, pTxt71, 72 * sizeof(TChar));
+    pTxtMut[64] = static_cast<TChar>('Z'); // Mutates 65th char (index 64)
+
+    const PATTERN_RULE<TChar> ProgRules[] =
+    {
+        { SelectStr<TChar>("ab*",               L"ab*"),               0, 0 },
+        { SelectStr<TChar>("abcd*",             L"abcd*"),             0, 1 },
+        { SelectStr<TChar>("abcdefg*",          L"abcdefg*"),          0, 2 },
+        { SelectStr<TChar>("abcdefghijklmnop*", L"abcdefghijklmnop*"), 0, 3 },
+        { pPat65,                                                      0, 4 }
+    };
+
+    const MATCH_EXPECTATION<TChar> ProgCases[] =
+    {
+        { pTxt71,  0, FALSE, 5, 0x1FUL, 8, MAXULONG, "Progressive Prefix All 5 Match" },
+        { pTxtMut, 0, FALSE, 4, 0x0FUL, 8, MAXULONG, "Progressive Prefix Index-64 Mutation Rejects 65-Char Rule" }
+    };
+
+    BOOLEAN bOk = RunRuleSetCorrectnessTest<TChar>(ProgRules, RTL_NUMBER_OF(ProgRules), ProgCases, RTL_NUMBER_OF(ProgCases), TRUE,
+                                                   "SWAR Progressive Prefix Lengths (2/4/7/16/65)");
+
+    // ReDoS Immunity: 16 '*' separated by 'a' ending in 'b' over 200 'a's + 'c' / 'b'
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pTxt71,  kBufCap, static_cast<TChar>('a'), 200, SelectStr<TChar>("c", L"c"));
+        BuildRepeatedPrefixString(pTxtMut, kBufCap, static_cast<TChar>('a'), 200, SelectStr<TChar>("b", L"b"));
+
+        const PATTERN_RULE<TChar> RedosRules[] =
+        {
+            { SelectStr<TChar>("a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", L"a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"), 0, 0 }
+        };
+
+        const MATCH_EXPECTATION<TChar> RedosCases[] =
+        {
+            { pTxt71,  0, FALSE, 0, 0,          8, MAXULONG, "ReDoS 200*'a'+'c' Linear Miss" },
+            { pTxtMut, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "ReDoS 200*'a'+'b' Linear Match" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(RedosRules, 1, RedosCases, 2, TRUE, "ReDoS Immunity (16* Over 200 Chars)");
+    }
+
+    ExFreePoolWithTag(pTxtMut, TEST_POOL__TAG);
+    ExFreePoolWithTag(pTxt71,  TEST_POOL__TAG);
+    ExFreePoolWithTag(pPat65,  TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunApiContractAndBoundariesTest
+// Validates strict FIFO duplicate ordering, engine lifecycle/invalid parameter contracts,
+// embedded NUL ('\0') handling, and exact-length non-null-terminated buffer boundaries
+// (both decoy-at-cchLen logical checks and exact-size allocations for Special Pool/ASan).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunApiContractAndBoundariesTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr ULONG kSentinel = 0xCAFEBABEUL;
+
+    // 1. Strict FIFO Duplicate Pattern Ordering ([101, 102, 103] exact index order)
+    {
+        KmWildcardNfa<PatternContext, TChar> Nfa(TRUE);
+        const TChar*                         pszPat = SelectStr<TChar>("service_*_start", L"service_*_start");
+        const TChar*                         pszTxt = SelectStr<TChar>("service_auth_start", L"service_auth_start");
+        const ULONG                          ulIds[3] = { 101UL, 102UL, 103UL };
+
+        for (ULONG i = 0; i < 3; i++)
+        {
+            PatternContext ctx = { ulIds[i] };
+            if (!NT_SUCCESS(Nfa.AddPattern(pszPat, KStringLength(pszPat), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx))) [[unlikely]]
+            {
+                return FALSE;
+            }
+        }
+
+        if (!NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        PatternContext FirstRes = { kSentinel };
+        PatternContext AllRes[4];
+        ULONG          ulCount  = 0;
+
+        if (!Nfa.MatchFirst(pszTxt, KStringLength(pszTxt), &FirstRes) || FirstRes.ulPatternId != 101UL ||
+            !Nfa.MatchAll(pszTxt, KStringLength(pszTxt), AllRes, 4, &ulCount) || ulCount != 3UL ||
+            AllRes[0].ulPatternId != 101UL || AllRes[1].ulPatternId != 102UL || AllRes[2].ulPatternId != 103UL) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Strict FIFO Duplicate Pattern Ordering\n");
+            return FALSE;
+        }
+    }
+
+    // 2. Engine Lifecycle, Invalid Arguments & Optional NULL Output Pointers
+    {
+        KmWildcardNfa<PatternContext, TChar> Nfa(TRUE);
+        const TChar*                         pszPat = SelectStr<TChar>("alpha.txt", L"alpha.txt");
+        const TChar*                         pszPat2 = SelectStr<TChar>("beta.txt", L"beta.txt");
+        PatternContext                       ctx1   = { 100UL };
+        PatternContext                       ctx2   = { 200UL };
+        PatternContext                       Res    = { kSentinel };
+        ULONG                                ulCnt  = 0xFFFFFFFFUL;
+
+        // Empty Compile() succeeds and cleanly returns FALSE with ulCount == 0
+        if (!NT_SUCCESS(Nfa.Compile()) ||
+            Nfa.MatchFirst(pszPat, KStringLength(pszPat), &Res) || Res.ulPatternId != kSentinel ||
+            Nfa.MatchAll(pszPat, KStringLength(pszPat), &Res, 1, &ulCnt) || ulCnt != 0) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Empty Compile() Contract\n");
+            return FALSE;
+        }
+
+        // Invalid parameters rejected
+        if (NT_SUCCESS(Nfa.AddPattern(NULL, 5, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1)) ||
+            NT_SUCCESS(Nfa.AddPattern(pszPat, KStringLength(pszPat), static_cast<typename KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE>(99), ctx1))) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: AddPattern Invalid Parameter Rejection\n");
+            return FALSE;
+        }
+
+        // AddPattern(NULL, 0) accepted (matches empty input)
+        if (!NT_SUCCESS(Nfa.AddPattern(NULL, 0, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1))) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: AddPattern(NULL, 0) Acceptance\n");
+            return FALSE;
+        }
+
+        // Pre-Compile() fast-fail
+        ulCnt = 0xFFFFFFFFUL;
+        if (Nfa.MatchFirst(NULL, 0, &Res) || Nfa.MatchAll(NULL, 0, &Res, 1, &ulCnt) || ulCnt != 0) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Pre-Compile() Fast-Fail\n");
+            return FALSE;
+        }
+
+        if (!NT_SUCCESS(Nfa.Compile()) ||
+            !Nfa.MatchFirst(NULL, 0, &Res) || Res.ulPatternId != 100UL ||
+            !Nfa.MatchFirst(SelectStr<TChar>("", L""), 0, &Res) || Res.ulPatternId != 100UL) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: (NULL, 0) Empty Pattern Match\n");
+            return FALSE;
+        }
+
+        // MatchFirst/MatchAll with (NULL, 5) fail cleanly without touching sentinel
+        Res.ulPatternId = kSentinel;
+        ulCnt           = 0xFFFFFFFFUL;
+        if (Nfa.MatchFirst(NULL, 5, &Res) || Res.ulPatternId != kSentinel ||
+            Nfa.MatchAll(NULL, 5, &Res, 1, &ulCnt) || ulCnt != 0 || Res.ulPatternId != kSentinel) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: MatchFirst/MatchAll (NULL, 5) Safety\n");
+            return FALSE;
+        }
+
+        // Post-Compile() AddPattern invalidates compiled state until re-Compile()
+        if (!NT_SUCCESS(Nfa.AddPattern(pszPat, KStringLength(pszPat), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1))) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        ulCnt = 0xFFFFFFFFUL;
+        if (Nfa.MatchFirst(NULL, 0, &Res) || Nfa.MatchAll(NULL, 0, &Res, 1, &ulCnt) || ulCnt != 0) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Post-Compile() AddPattern Invalidation\n");
+            return FALSE;
+        }
+
+        // Re-compile and test optional NULL output pointers (count-only MatchAll, NULL pulMatchCount, NULL pOutContext)
+        if (!NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        ulCnt = 0xFFFFFFFFUL;
+        if (!Nfa.MatchAll(pszPat, KStringLength(pszPat), NULL, 0, &ulCnt) || ulCnt != 1UL ||
+            !Nfa.MatchAll(pszPat, KStringLength(pszPat), &Res, 1, NULL) ||
+            !Nfa.MatchAll(pszPat, KStringLength(pszPat), NULL, 0, NULL) ||
+            !Nfa.MatchFirst(pszPat, KStringLength(pszPat), NULL)) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Optional NULL Output Pointer Contract\n");
+            return FALSE;
+        }
+
+        // Post-Clear() reuse with new context ID 200
+        Nfa.Clear();
+        if (!NT_SUCCESS(Nfa.AddPattern(pszPat2, KStringLength(pszPat2), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx2)) ||
+            !NT_SUCCESS(Nfa.Compile()) ||
+            Nfa.MatchFirst(pszPat, KStringLength(pszPat), &Res) ||
+            !Nfa.MatchFirst(pszPat2, KStringLength(pszPat2), &Res) ||
+            Res.ulPatternId != 200UL) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Post-Clear() Engine Reuse\n");
+            return FALSE;
+        }
+    }
+
+    // 3. Embedded NUL ('\0') Across Literal, '?', and Root '*' Broadcast
+    {
+        const TChar szPatExact[3] = { static_cast<TChar>('a'), static_cast<TChar>('\0'), static_cast<TChar>('b') };
+        const TChar szPatAny[4]   = { static_cast<TChar>('a'), static_cast<TChar>('\0'), static_cast<TChar>('?'), static_cast<TChar>('b') };
+        const TChar szPatStar[5]  = { static_cast<TChar>('*'), static_cast<TChar>('\0'), static_cast<TChar>('a'), static_cast<TChar>('b'), static_cast<TChar>('c') };
+
+        KmWildcardNfa<PatternContext, TChar> NfaExact(TRUE);
+        KmWildcardNfa<PatternContext, TChar> NfaStar(TRUE);
+        PatternContext                       ctx0 = { 0 };
+        PatternContext                       ctx1 = { 1 };
+        PatternContext                       Res  = { MAXULONG };
+        ULONG                                ulCnt = 0;
+
+        if (!NT_SUCCESS(NfaExact.AddPattern(szPatExact, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+            !NT_SUCCESS(NfaExact.AddPattern(szPatAny,   4, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1)) ||
+            !NT_SUCCESS(NfaExact.Compile()) ||
+            !NT_SUCCESS(NfaStar.AddPattern(szPatStar,   5, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+            !NT_SUCCESS(NfaStar.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        const TChar szHit0[3] = { static_cast<TChar>('A'), static_cast<TChar>('\0'), static_cast<TChar>('B') };
+        const TChar szHit1[4] = { static_cast<TChar>('A'), static_cast<TChar>('\0'), static_cast<TChar>('X'), static_cast<TChar>('B') };
+        const TChar szMiss[3] = { static_cast<TChar>('A'), static_cast<TChar>('x'),  static_cast<TChar>('B') };
+
+        if (!NfaExact.MatchFirst(szHit0, 3, &Res) || Res.ulPatternId != 0UL ||
+            !NfaExact.MatchFirst(szHit1, 4, &Res) || Res.ulPatternId != 1UL ||
+            NfaExact.MatchFirst(szMiss,  3, &Res)) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Embedded NUL Exact / '?' Match\n");
+            return FALSE;
+        }
+
+        TChar* pNulBuf = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, 80 * sizeof(TChar), TEST_POOL__TAG));
+        if (pNulBuf == NULL) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        for (size_t i = 0; i < 70; i++) pNulBuf[i] = static_cast<TChar>('x');
+        pNulBuf[70] = static_cast<TChar>('\0');
+        pNulBuf[71] = static_cast<TChar>('A');
+        pNulBuf[72] = static_cast<TChar>('B');
+        pNulBuf[73] = static_cast<TChar>('C');
+
+        BOOLEAN bNulHit = NfaStar.MatchAll(pNulBuf, 74, &Res, 1, &ulCnt) && ulCnt == 1UL &&
+                          NfaStar.MatchFirst(pNulBuf, 74, &Res);
+
+        // Without NUL: <70 'x's> + "ABC" (length 73) must miss
+        pNulBuf[70] = static_cast<TChar>('A');
+        pNulBuf[71] = static_cast<TChar>('B');
+        pNulBuf[72] = static_cast<TChar>('C');
+        BOOLEAN bNoNulMiss = !NfaStar.MatchAll(pNulBuf, 73, &Res, 1, &ulCnt) &&
+                             !NfaStar.MatchFirst(pNulBuf, 73, &Res);
+
+        ExFreePoolWithTag(pNulBuf, TEST_POOL__TAG);
+
+        if (!bNulHit || !bNoNulMiss) [[unlikely]]
+        {
+            LOG_ERR("[NFA_TEST] [!] FAIL: Embedded NUL Root '*' Broadcast\n");
+            return FALSE;
+        }
+    }
+
+    // 4. Non-Null-Terminated Buffer Boundaries (3,4,5,7,8,9,15,16,17,63,64,65):
+    //    (a) (cchLen + 1) allocation with completion decoy at pBuf[cchLen] (logical guard)
+    //    (b) Exact cchLen * sizeof(TChar) allocation with no +1 (physical overread guard)
+    {
+        static const size_t kLengths[] = { 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65 };
+        TChar*              pPatBuf    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, 80 * sizeof(TChar), TEST_POOL__TAG));
+        TChar*              pSibBuf    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, 80 * sizeof(TChar), TEST_POOL__TAG));
+
+        if (pPatBuf == NULL || pSibBuf == NULL) [[unlikely]]
+        {
+            if (pSibBuf != NULL) ExFreePoolWithTag(pSibBuf, TEST_POOL__TAG);
+            if (pPatBuf != NULL) ExFreePoolWithTag(pPatBuf, TEST_POOL__TAG);
+            return FALSE;
+        }
+
+        BOOLEAN bBoundsOk = TRUE;
+
+        for (ULONG idx = 0; idx < RTL_NUMBER_OF(kLengths) && bBoundsOk; idx++)
+        {
+            size_t cchLen = kLengths[idx];
+
+            // Build exact literal & Radix sibling of length (cchLen + 1), ending with 'Z'
+            for (size_t k = 0; k < cchLen; k++)
+            {
+                pPatBuf[k] = static_cast<TChar>('a' + (k % 20));
+                pSibBuf[k] = static_cast<TChar>('b' + (k % 20));
+            }
+            pPatBuf[0]      = static_cast<TChar>('a');
+            pSibBuf[0]      = static_cast<TChar>('b');
+            pPatBuf[cchLen] = static_cast<TChar>('Z');
+            pSibBuf[cchLen] = static_cast<TChar>('Z');
+
+            // Engine 1: Shared Root Prefix (1 exact literal of length cchLen + 1)
+            // Engine 2: Radix (2 disjoint literals of length cchLen + 1)
+            // Engine 3: Digraph (*<lastChar>Z)
+            // Engine 4: SwarFilter (*<lastChar>Z, *1Z, *2Z, *3Z)
+            KmWildcardNfa<PatternContext, TChar> NfaRoot(TRUE);
+            KmWildcardNfa<PatternContext, TChar> NfaRadix(TRUE);
+            KmWildcardNfa<PatternContext, TChar> NfaDigraph(TRUE);
+            KmWildcardNfa<PatternContext, TChar> NfaFilter(TRUE);
+
+            TChar szDigraph[3] = { static_cast<TChar>('*'), pPatBuf[cchLen - 1], static_cast<TChar>('Z') };
+            TChar szF1[3]      = { static_cast<TChar>('*'), static_cast<TChar>('1'), static_cast<TChar>('Z') };
+            TChar szF2[3]      = { static_cast<TChar>('*'), static_cast<TChar>('2'), static_cast<TChar>('Z') };
+            TChar szF3[3]      = { static_cast<TChar>('*'), static_cast<TChar>('3'), static_cast<TChar>('Z') };
+
+            PatternContext ctx0 = { 0 };
+            PatternContext ctx1 = { 1 };
+            PatternContext ctx2 = { 2 };
+            PatternContext ctx3 = { 3 };
+
+            if (!NT_SUCCESS(NfaRoot.AddPattern(pPatBuf, cchLen + 1, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+                !NT_SUCCESS(NfaRoot.Compile()) ||
+                !NT_SUCCESS(NfaRadix.AddPattern(pPatBuf, cchLen + 1, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+                !NT_SUCCESS(NfaRadix.AddPattern(pSibBuf, cchLen + 1, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1)) ||
+                !NT_SUCCESS(NfaRadix.Compile()) ||
+                !NT_SUCCESS(NfaDigraph.AddPattern(szDigraph, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+                !NT_SUCCESS(NfaDigraph.Compile()) ||
+                !NT_SUCCESS(NfaFilter.AddPattern(szDigraph, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx0)) ||
+                !NT_SUCCESS(NfaFilter.AddPattern(szF1, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx1)) ||
+                !NT_SUCCESS(NfaFilter.AddPattern(szF2, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx2)) ||
+                !NT_SUCCESS(NfaFilter.AddPattern(szF3, 3, KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx3)) ||
+                !NT_SUCCESS(NfaFilter.Compile())) [[unlikely]]
+            {
+                bBoundsOk = FALSE;
+                break;
+            }
+
+            // (a) Decoy-at-cchLen buffer (no NUL terminator; pDecoy[cchLen] == 'Z' completes all 4 engines if read)
+            TChar* pDecoy = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, (cchLen + 1) * sizeof(TChar), TEST_POOL__TAG));
+            // (b) Exact-size buffer (no NUL terminator, no +1 byte; detects physical SWAR overreads under Special Pool/ASan)
+            TChar* pExact = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, cchLen * sizeof(TChar), TEST_POOL__TAG));
+
+            if (pDecoy == NULL || pExact == NULL) [[unlikely]]
+            {
+                if (pExact != NULL) ExFreePoolWithTag(pExact, TEST_POOL__TAG);
+                if (pDecoy != NULL) ExFreePoolWithTag(pDecoy, TEST_POOL__TAG);
+                bBoundsOk = FALSE;
+                break;
+            }
+
+            RtlCopyMemory(pDecoy, pPatBuf, (cchLen + 1) * sizeof(TChar));
+            RtlCopyMemory(pExact, pPatBuf, cchLen * sizeof(TChar));
+
+            auto VerifyNeverMatchesPastLen = [&](const KmWildcardNfa<PatternContext, TChar>& rNfa) -> BOOLEAN
+            {
+                PatternContext Res   = { kSentinel };
+                ULONG          ulCnt = 0xFFFFFFFFUL;
+
+                if (rNfa.MatchFirst(pDecoy, cchLen, &Res) || rNfa.MatchAll(pDecoy, cchLen, &Res, 1, &ulCnt) || ulCnt != 0 ||
+                    rNfa.MatchFirst(pExact, cchLen, &Res) || rNfa.MatchAll(pExact, cchLen, &Res, 1, &ulCnt) || ulCnt != 0) [[unlikely]]
+                {
+                    return FALSE;
+                }
+
+                // Confirm the full (cchLen + 1) buffer DOES match
+                if (!rNfa.MatchFirst(pDecoy, cchLen + 1, &Res) || !rNfa.MatchAll(pDecoy, cchLen + 1, &Res, 1, &ulCnt) || ulCnt != 1UL) [[unlikely]]
+                {
+                    return FALSE;
+                }
+
+                return TRUE;
+            };
+
+            if (!VerifyNeverMatchesPastLen(NfaRoot) ||
+                !VerifyNeverMatchesPastLen(NfaRadix) ||
+                !VerifyNeverMatchesPastLen(NfaDigraph) ||
+                !VerifyNeverMatchesPastLen(NfaFilter)) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: Non-NUL Buffer Boundary At Length %Iu\n", cchLen);
+                bBoundsOk = FALSE;
+            }
+
+            ExFreePoolWithTag(pExact, TEST_POOL__TAG);
+            ExFreePoolWithTag(pDecoy, TEST_POOL__TAG);
+        }
+
+        ExFreePoolWithTag(pSibBuf, TEST_POOL__TAG);
+        ExFreePoolWithTag(pPatBuf, TEST_POOL__TAG);
+
+        if (!bBoundsOk) [[unlikely]]
+        {
+            return FALSE;
+        }
+    }
+
+    LOG_INFO("[NFA_TEST] [+] PASS: API Contract, FIFO, Embedded NUL & Exact Buffer Boundaries\n");
+    return TRUE;
+}
+
+// -------------------------------------------------------------------------------------
+// Context and worker for Path B (> 64 state words) multi-threaded contention stress test.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+struct PATHB_STRESS_CTX
+{
+    const KmWildcardNfa<PatternContext, TChar>* pNfa;
+    volatile LONG                               lFailed;
+};
+
+template <typename TChar>
+VOID PathBStressWorkerT(_Inout_ TEST_WORKER_CONTEXT* __restrict pCtx)
+{
+    PAGED_CODE();
+
+    PATHB_STRESS_CTX<TChar>* pStress = static_cast<PATHB_STRESS_CTX<TChar>*>(pCtx->pUserContext);
+    KeWaitForSingleObject(pCtx->pStartEvent, Executive, KernelMode, FALSE, NULL);
+
+    constexpr size_t kBufCap = 128;
+    TChar*           pBuf    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pBuf == NULL) [[unlikely]]
+    {
+        WriteRelease(&pStress->lFailed, 1);
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
+
+    // Run a fixed 500 iterations ignoring plStopFlag so StopAndWaitThreads(pMgr, 0)
+    // joins cleanly after all iterations complete without aborting early.
+    for (ULONG iter = 0; iter < 500; iter++)
+    {
+        if (ReadAcquire(&g_lAbortTests) != 0 || ReadAcquire(&pStress->lFailed) != 0) [[unlikely]]
+        {
+            break;
+        }
+
+        ULONG ulRuleIdx    = (pCtx->ulThreadId * 97UL + iter) % 600UL;
+        ULONG ulExpectedId = ulRuleIdx + 1UL;
+
+        if constexpr (sizeof(TChar) == 1)
+        {
+            sprintf_s(reinterpret_cast<char*>(pBuf), kBufCap, "p%04u_branch_middle_payload_tail_%04u",
+                      static_cast<unsigned int>(ulRuleIdx), static_cast<unsigned int>(ulRuleIdx));
+        }
+        else
+        {
+            swprintf_s(reinterpret_cast<wchar_t*>(pBuf), kBufCap, L"p%04u_branch_middle_payload_tail_%04u",
+                       static_cast<unsigned int>(ulRuleIdx), static_cast<unsigned int>(ulRuleIdx));
+        }
+
+        size_t         cchHitLen = KStringLength(pBuf);
+        PatternContext ResFirst  = { MAXULONG };
+        PatternContext ResAll[4];
+        ULONG          ulCount   = 0;
+
+        if (!pStress->pNfa->MatchFirst(pBuf, cchHitLen, &ResFirst) || ResFirst.ulPatternId != ulExpectedId ||
+            !pStress->pNfa->MatchAll(pBuf, cchHitLen, ResAll, 4, &ulCount) || ulCount != 1UL || ResAll[0].ulPatternId != ulExpectedId) [[unlikely]]
+        {
+            WriteRelease(&pStress->lFailed, 1);
+            break;
+        }
+
+        if constexpr (sizeof(TChar) == 1)
+        {
+            sprintf_s(reinterpret_cast<char*>(pBuf), kBufCap, "p%04u_branch_middle_payload_tail_9999",
+                      static_cast<unsigned int>(ulRuleIdx));
+        }
+        else
+        {
+            swprintf_s(reinterpret_cast<wchar_t*>(pBuf), kBufCap, L"p%04u_branch_middle_payload_tail_9999",
+                       static_cast<unsigned int>(ulRuleIdx));
+        }
+
+        size_t cchMissLen    = KStringLength(pBuf);
+        ResFirst.ulPatternId = 0xCAFEBABEUL;
+        ulCount              = 0xFFFFFFFFUL;
+
+        if (pStress->pNfa->MatchFirst(pBuf, cchMissLen, &ResFirst) || ResFirst.ulPatternId != 0xCAFEBABEUL ||
+            pStress->pNfa->MatchAll(pBuf, cchMissLen, ResAll, 4, &ulCount) || ulCount != 0UL) [[unlikely]]
+        {
+            WriteRelease(&pStress->lFailed, 1);
+            break;
+        }
+    }
+
+    ExFreePoolWithTag(pBuf, TEST_POOL__TAG);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunPathBMultiThreadStressTest
+// Exercises Path B (> 64 state words: 600 rules -> 8,468 states = 133 words) scratch
+// latch contention and ExAllocatePool2 fallback across concurrent kernel worker threads.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunPathBMultiThreadStressTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    KmWildcardNfa<PatternContext, TChar> Nfa(TRUE);
+    constexpr size_t                     kPatCap = 128;
+    TChar*                               pPatBuf = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kPatCap * sizeof(TChar), TEST_POOL__TAG));
+
+    if (pPatBuf == NULL) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    for (ULONG i = 0; i < 600; i++)
+    {
+        if constexpr (sizeof(TChar) == 1)
+        {
+            sprintf_s(reinterpret_cast<char*>(pPatBuf), kPatCap, "P%04u_branch_*_tail_%04u",
+                      static_cast<unsigned int>(i), static_cast<unsigned int>(i));
+        }
+        else
+        {
+            swprintf_s(reinterpret_cast<wchar_t*>(pPatBuf), kPatCap, L"P%04u_branch_*_tail_%04u",
+                       static_cast<unsigned int>(i), static_cast<unsigned int>(i));
+        }
+
+        PatternContext ctx = { i + 1UL };
+        if (!NT_SUCCESS(Nfa.AddPattern(pPatBuf, KStringLength(pPatBuf), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx))) [[unlikely]]
+        {
+            ExFreePoolWithTag(pPatBuf, TEST_POOL__TAG);
+            return FALSE;
+        }
+    }
+
+    ExFreePoolWithTag(pPatBuf, TEST_POOL__TAG);
+
+    if (!NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    // TEST_THREAD_MANAGER embeds KEVENT StartEvent and MUST reside in Non-Paged Pool
+    TEST_THREAD_MANAGER* pMgr = static_cast<TEST_THREAD_MANAGER*>(
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(TEST_THREAD_MANAGER), TEST_POOL__TAG));
+
+    if (pMgr == NULL) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    PATHB_STRESS_CTX<TChar> StressCtx = { &Nfa, 0 };
+    StartThreads(pMgr, 8, PathBStressWorkerT<TChar>, &StressCtx);
+    StopAndWaitThreads(pMgr, 0);
+
+    ExFreePoolWithTag(pMgr, TEST_POOL__TAG);
+
+    if (ReadAcquire(&StressCtx.lFailed) != 0) [[unlikely]]
+    {
+        LOG_ERR("[NFA_TEST] [!] FAIL: Path B Multi-Threaded Contention Stress\n");
+        return FALSE;
+    }
+
+    LOG_INFO("[NFA_TEST] [+] PASS: Path B Multi-Threaded Contention Stress\n");
+    return TRUE;
+}
+
+// -------------------------------------------------------------------------------------
+// Independent O(P * T) rolling-row DP wildcard oracle matching KmWildcardNfa grammar.
+// Expects pDpRows to hold at least 2 * (cchText + 1) BOOLEAN entries.
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunFuzzDpOracleMatch(_In_reads_(cchPat)  const TChar* __restrict pPat,
+                             _In_                size_t                  cchPat,
+                             _In_                UINT8                   ucScope,
+                             _In_reads_(cchText) const TChar* __restrict pText,
+                             _In_                size_t                  cchText,
+                             _In_                BOOLEAN                 bCaseInsensitive,
+                             _Out_writes_(2 * (cchText + 1)) BOOLEAN*    pDpRows) noexcept
+{
+    struct FUZZ_TOKEN
+    {
+        UINT8 ucType; // 0 = Literal, 1 = Any ('?'), 2 = Star ('*')
+        TChar ch;
+    };
+
+    FUZZ_TOKEN Tokens[64];
+    ULONG      ulTokCount = 0;
+
+    for (size_t i = 0; i < cchPat && ulTokCount < RTL_NUMBER_OF(Tokens); i++)
+    {
+        TChar ch = pPat[i];
+
+        if (ch == static_cast<TChar>('|') && (i + 1) < cchPat)
+        {
+            TChar chNext = pPat[i + 1];
+            if (chNext == static_cast<TChar>('*') ||
+                chNext == static_cast<TChar>('?') ||
+                chNext == static_cast<TChar>('|'))
+            {
+                i++;
+                Tokens[ulTokCount].ucType = 0;
+                Tokens[ulTokCount].ch     = bCaseInsensitive ? FuzzUpcaseChar(chNext) : chNext;
+                ulTokCount++;
+                continue;
+            }
+        }
+
+        if (ch == static_cast<TChar>('*'))
+        {
+            if (ulTokCount == 0 || Tokens[ulTokCount - 1].ucType != 2)
+            {
+                Tokens[ulTokCount].ucType = 2;
+                Tokens[ulTokCount].ch     = 0;
+                ulTokCount++;
+            }
+        }
+        else if (ch == static_cast<TChar>('?'))
+        {
+            Tokens[ulTokCount].ucType = 1;
+            Tokens[ulTokCount].ch     = 0;
+            ulTokCount++;
+        }
+        else
+        {
+            Tokens[ulTokCount].ucType = 0;
+            Tokens[ulTokCount].ch     = bCaseInsensitive ? FuzzUpcaseChar(ch) : ch;
+            ulTokCount++;
+        }
+    }
+
+    size_t   cchRow = cchText + 1;
+    BOOLEAN* pPrev  = pDpRows;
+    BOOLEAN* pCur   = pDpRows + cchRow;
+
+    RtlZeroMemory(pPrev, cchRow * sizeof(BOOLEAN));
+    pPrev[0] = TRUE;
+
+    for (ULONG t = 0; t < ulTokCount; t++)
+    {
+        if (Tokens[t].ucType == 2)
+        {
+            pCur[0] = pPrev[0];
+            for (size_t j = 1; j <= cchText; j++)
+            {
+                BOOLEAN bCanCross = (ucScope == 0) || (pText[j - 1] != static_cast<TChar>('\\'));
+                pCur[j]           = (pPrev[j] || (bCanCross && pCur[j - 1])) ? TRUE : FALSE;
+            }
+        }
+        else if (Tokens[t].ucType == 1)
+        {
+            pCur[0] = FALSE;
+            for (size_t j = 1; j <= cchText; j++)
+            {
+                BOOLEAN bCanCross = (ucScope == 0) || (pText[j - 1] != static_cast<TChar>('\\'));
+                pCur[j]           = (bCanCross && pPrev[j - 1]) ? TRUE : FALSE;
+            }
+        }
+        else
+        {
+            pCur[0] = FALSE;
+            for (size_t j = 1; j <= cchText; j++)
+            {
+                TChar chIn = bCaseInsensitive ? FuzzUpcaseChar(pText[j - 1]) : pText[j - 1];
+                pCur[j]    = (pPrev[j - 1] && (chIn == Tokens[t].ch)) ? TRUE : FALSE;
+            }
+        }
+
+        BOOLEAN* pTmp = pPrev;
+        pPrev         = pCur;
+        pCur          = pTmp;
+    }
+
+    return pPrev[cchText];
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunDifferentialFuzzOracleTest
+// Deterministic xorshift64 differential fuzzer comparing KmWildcardNfa against an
+// independent O(P * T) DP oracle across 120 random engines (CS & CI, mixed scopes,
+// Radix chains, short and >= 70-char probes, plus non-ASCII/high-bit symbols).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunDifferentialFuzzOracleTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr ULONG  kNumEngines    = 120;
+    constexpr ULONG  kProbesPerEng  = 20;
+    constexpr ULONG  kMaxPatterns   = 10;
+    constexpr size_t kMaxPatLen     = 40;
+    constexpr size_t kMaxTextLen    = 128;
+    constexpr size_t kDpBytes       = 2 * (kMaxTextLen + 1) * sizeof(BOOLEAN); // 258 bytes
+
+    TChar*   pPats   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kMaxPatterns * kMaxPatLen * sizeof(TChar), TEST_POOL__TAG));
+    TChar*   pText   = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, (kMaxTextLen + 1) * sizeof(TChar), TEST_POOL__TAG));
+    BOOLEAN* pDpRows = static_cast<BOOLEAN*>(ExAllocatePool2(POOL_FLAG_PAGED, kDpBytes, TEST_POOL__TAG));
+
+    if (pPats == NULL || pText == NULL || pDpRows == NULL) [[unlikely]]
+    {
+        if (pDpRows != NULL) ExFreePoolWithTag(pDpRows, TEST_POOL__TAG);
+        if (pText   != NULL) ExFreePoolWithTag(pText,   TEST_POOL__TAG);
+        if (pPats   != NULL) ExFreePoolWithTag(pPats,   TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    ULONG64 ullRng = 0x9E3779B97F4A7C15ULL;
+    auto NextRand = [&]() noexcept -> ULONG64
+    {
+        ullRng ^= ullRng << 13;
+        ullRng ^= ullRng >> 7;
+        ullRng ^= ullRng << 17;
+        return ullRng;
+    };
+
+    TChar Alphabet[14] =
+    {
+        static_cast<TChar>('a'),  static_cast<TChar>('b'), static_cast<TChar>('c'),
+        static_cast<TChar>('A'),  static_cast<TChar>('B'), static_cast<TChar>('\\'),
+        static_cast<TChar>('*'),  static_cast<TChar>('?'), static_cast<TChar>('|'),
+        static_cast<TChar>('a'),  static_cast<TChar>('b'), static_cast<TChar>('*'),
+        static_cast<TChar>('a'),  static_cast<TChar>('b')
+    };
+
+    ULONG ulAlphaCount = 12;
+    if constexpr (sizeof(TChar) == 1)
+    {
+        Alphabet[12] = static_cast<TChar>(0xE1);
+        ulAlphaCount = 13;
+    }
+    else
+    {
+        if (RtlUpcaseUnicodeChar(0x00E9) == 0x00C9)
+        {
+            Alphabet[12] = static_cast<TChar>(0x00E9);
+            Alphabet[13] = static_cast<TChar>(0x00C9);
+            ulAlphaCount = 14;
+        }
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    for (ULONG eng = 0; eng < kNumEngines && bOk; eng++)
+    {
+        if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+        {
+            bOk = FALSE;
+            break;
+        }
+
+        BOOLEAN                              bCaseInsensitive = ((eng & 1UL) != 0) ? TRUE : FALSE;
+        ULONG                                ulPatCount       = static_cast<ULONG>(NextRand() % kMaxPatterns) + 1UL;
+        size_t                               cchPatLens[kMaxPatterns];
+        UINT8                                ucScopes[kMaxPatterns];
+        KmWildcardNfa<PatternContext, TChar> Nfa(bCaseInsensitive);
+
+        for (ULONG p = 0; p < ulPatCount; p++)
+        {
+            size_t cchLen = static_cast<size_t>(NextRand() % 14ULL);
+            if ((NextRand() & 3ULL) == 0)
+            {
+                cchLen += 10; // Trigger Radix literal-run compression
+            }
+
+            TChar* pCurPat = pPats + (p * kMaxPatLen);
+            for (size_t c = 0; c < cchLen; c++)
+            {
+                pCurPat[c] = Alphabet[NextRand() % ulAlphaCount];
+            }
+
+            cchPatLens[p] = cchLen;
+            ucScopes[p]   = ((NextRand() & 3ULL) == 0) ? 1U : 0U;
+
+            PatternContext ctx = { p };
+            if (!NT_SUCCESS(Nfa.AddPattern(pCurPat,
+                                           cchLen,
+                                           static_cast<typename KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE>(ucScopes[p]),
+                                           ctx))) [[unlikely]]
+            {
+                bOk = FALSE;
+                break;
+            }
+        }
+
+        if (!bOk || !NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+        {
+            bOk = FALSE;
+            break;
+        }
+
+        for (ULONG probe = 0; probe < kProbesPerEng && bOk; probe++)
+        {
+            size_t cchText = ((probe & 3UL) == 0)
+                ? (70 + static_cast<size_t>(NextRand() % 40ULL)) // Long 70..109-char probes
+                : static_cast<size_t>(NextRand() % 24ULL);       // Short 0..23-char probes
+
+            for (size_t c = 0; c < cchText; c++)
+            {
+                pText[c] = Alphabet[NextRand() % ulAlphaCount];
+            }
+
+            ULONG ulExpectedMask  = 0;
+            ULONG ulExpectedCount = 0;
+            for (ULONG p = 0; p < ulPatCount; p++)
+            {
+                if (RunFuzzDpOracleMatch(pPats + (p * kMaxPatLen),
+                                         cchPatLens[p],
+                                         ucScopes[p],
+                                         pText,
+                                         cchText,
+                                         bCaseInsensitive,
+                                         pDpRows))
+                {
+                    ulExpectedMask |= (1UL << p);
+                    ulExpectedCount++;
+                }
+            }
+
+            BOOLEAN        bExpect  = (ulExpectedCount > 0) ? TRUE : FALSE;
+            PatternContext ResAll[16];
+            PatternContext ResFirst = { 0xCAFEBABEUL };
+            ULONG          ulCount  = 0xFFFFFFFFUL;
+
+            BOOLEAN bAll   = Nfa.MatchAll(pText, cchText, ResAll, 16, &ulCount);
+            BOOLEAN bFirst = Nfa.MatchFirst(pText, cchText, &ResFirst);
+
+            ULONG ulActualMask = 0;
+            if (bAll)
+            {
+                for (ULONG k = 0; k < ulCount && k < 16UL; k++)
+                {
+                    ulActualMask |= (1UL << ResAll[k].ulPatternId);
+                }
+            }
+
+            BOOLEAN bFirstValid = (!bExpect)
+                ? (!bFirst && ResFirst.ulPatternId == 0xCAFEBABEUL)
+                : (bFirst && ResFirst.ulPatternId < ulPatCount && ((1UL << ResFirst.ulPatternId) & ulExpectedMask) != 0);
+
+            if (bAll != bExpect || ulCount != ulExpectedCount || ulActualMask != ulExpectedMask || !bFirstValid) [[unlikely]]
+            {
+                LOG_ERR("[NFA_TEST] [!] FAIL: Differential Fuzz Oracle (Eng=%u, Probe=%u, CI=%d, ExpMask=0x%X, GotMask=0x%X)\n",
+                        eng, probe, bCaseInsensitive, ulExpectedMask, ulActualMask);
+                bOk = FALSE;
+                break;
+            }
+        }
+    }
+
+    ExFreePoolWithTag(pDpRows, TEST_POOL__TAG);
+    ExFreePoolWithTag(pText,   TEST_POOL__TAG);
+    ExFreePoolWithTag(pPats,   TEST_POOL__TAG);
+
+    if (bOk) [[likely]]
+    {
+        LOG_INFO("[NFA_TEST] [+] PASS: Differential Fuzz Oracle (%u Engines x %u Probes)\n", kNumEngines, kProbesPerEng);
+    }
+
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunUnalignedBufferOffsetTest
+// Validates unaligned 64-bit SWAR loads across root prefix, Radix, digraph, and
+// SwarFilter at sub-quad pointer offsets (+1/+3/+7 for CHAR, +1/+2/+3 for WCHAR).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunUnalignedBufferOffsetTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 160;
+    TChar*           pRaw    = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(TChar), TEST_POOL__TAG));
+    if (pRaw == NULL) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    const size_t kOffsets[3] = { 1, (sizeof(TChar) == 1) ? 3U : 2U, (sizeof(TChar) == 1) ? 7U : 3U };
+    BOOLEAN      bOk         = TRUE;
+
+    for (ULONG idx = 0; idx < 3 && bOk; idx++)
+    {
+        TChar* pHit  = pRaw + kOffsets[idx];
+        size_t cchCap = kBufCap - kOffsets[idx];
+
+        // 1. Shared Root Prefix (> 16 chars)
+        RtlCopyMemory(pHit, SelectStr<TChar>("Unaligned_Root_Prefix_0123456789", L"Unaligned_Root_Prefix_0123456789"), 33 * sizeof(TChar));
+        const PATTERN_RULE<TChar>      RootRules[] = { { SelectStr<TChar>("unaligned_root_prefix_0123456789", L"unaligned_root_prefix_0123456789"), 0, 0 } };
+        const MATCH_EXPECTATION<TChar> RootCases[] = { { pHit, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Unaligned Root Prefix" } };
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(RootRules, 1, RootCases, 1, TRUE, "Unaligned SWAR Root Prefix");
+
+        // 2. Radix Chain
+        RtlCopyMemory(pHit, SelectStr<TChar>("a_Unaligned_Radix_0123456789_end", L"a_Unaligned_Radix_0123456789_end"), 33 * sizeof(TChar));
+        const PATTERN_RULE<TChar> RadixRules[] =
+        {
+            { SelectStr<TChar>("a_unaligned_radix_0123456789_end", L"a_unaligned_radix_0123456789_end"), 0, 0 },
+            { SelectStr<TChar>("b_unaligned_radix_0123456789_end", L"b_unaligned_radix_0123456789_end"), 0, 1 }
+        };
+        const MATCH_EXPECTATION<TChar> RadixCases[] = { { pHit, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Unaligned Radix Chain" } };
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(RadixRules, 2, RadixCases, 1, TRUE, "Unaligned SWAR Radix");
+
+        // 3. Digraph & SwarFilter over 80-char padding
+        BuildRepeatedPrefixString(pHit, cchCap, static_cast<TChar>('q'), 80, SelectStr<TChar>("GAMMA_END", L"GAMMA_END"));
+        const PATTERN_RULE<TChar>      DigraphRules[] = { { SelectStr<TChar>("*gamma_end", L"*gamma_end"), 0, 0 } };
+        const MATCH_EXPECTATION<TChar> DigraphCases[] = { { pHit, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Unaligned Digraph" } };
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(DigraphRules, 1, DigraphCases, 1, TRUE, "Unaligned SWAR Digraph");
+
+        const PATTERN_RULE<TChar> FilterRules[] =
+        {
+            { SelectStr<TChar>("*alpha_end", L"*alpha_end"), 0, 0 },
+            { SelectStr<TChar>("*beta_end",  L"*beta_end"),  0, 1 },
+            { SelectStr<TChar>("*gamma_end", L"*gamma_end"), 0, 2 },
+            { SelectStr<TChar>("*delta_end", L"*delta_end"), 0, 3 }
+        };
+        const MATCH_EXPECTATION<TChar> FilterCases[] = { { pHit, 0, FALSE, 1, (1UL << 2), 8, 2UL, "Unaligned SwarFilter" } };
+        bOk = bOk && RunRuleSetCorrectnessTest<TChar>(FilterRules, 4, FilterCases, 1, TRUE, "Unaligned SWAR Filter");
+    }
+
+    ExFreePoolWithTag(pRaw, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunDispatchLevelContractTest
+// Validates native kernel IRQL == DISPATCH_LEVEL execution of MatchFirst, MatchAll, and
+// Clear on non-paged buffers for CHAR (CI/CS), WCHAR (CS), and pure-ASCII WCHAR (CI).
+// -------------------------------------------------------------------------------------
+template <typename TChar>
+BOOLEAN RunDispatchLevelContractTest()
+{
+    PAGED_CODE();
+
+#ifdef _KERNEL_MODE
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    auto RunModeAtDispatch = [](BOOLEAN bCaseInsensitive) -> BOOLEAN
+    {
+        KmWildcardNfa<PatternContext, TChar> Nfa(bCaseInsensitive);
+        const TChar*                         pszPat1 = SelectStr<TChar>("\\Device\\HarddiskVolume?\\Windows\\*.dll", L"\\Device\\HarddiskVolume?\\Windows\\*.dll");
+        const TChar*                         pszPat2 = SelectStr<TChar>("*ntdll*", L"*ntdll*");
+        const TChar*                         pszSrc  = SelectStr<TChar>("\\Device\\HarddiskVolume2\\Windows\\ntdll.dll", L"\\Device\\HarddiskVolume2\\Windows\\ntdll.dll");
+        size_t                               cchLen  = KStringLength(pszSrc);
+        PatternContext                       ctx1    = { 1 };
+        PatternContext                       ctx2    = { 2 };
+
+        if (!NT_SUCCESS(Nfa.AddPattern(pszPat1, KStringLength(pszPat1), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_PATH_SEGMENT, ctx1)) ||
+            !NT_SUCCESS(Nfa.AddPattern(pszPat2, KStringLength(pszPat2), KmWildcardNfa<PatternContext, TChar>::WILD_CARD_SCOPE::SCOPE_DEFAULT, ctx2)) ||
+            !NT_SUCCESS(Nfa.Compile())) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        // Input buffer must reside in Non-Paged Pool when evaluated at DISPATCH_LEVEL
+        TChar* pNonPagedText = static_cast<TChar*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, (cchLen + 1) * sizeof(TChar), TEST_POOL__TAG));
+        if (pNonPagedText == NULL) [[unlikely]]
+        {
+            return FALSE;
+        }
+
+        RtlCopyMemory(pNonPagedText, pszSrc, (cchLen + 1) * sizeof(TChar));
+
+        PatternContext ResFirst = { MAXULONG };
+        PatternContext ResAll[4];
+        ULONG          ulCount  = 0;
+        KIRQL          oldIrql  = PASSIVE_LEVEL;
+
+        KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+        BOOLEAN bFirst = Nfa.MatchFirst(pNonPagedText, cchLen, &ResFirst);
+        BOOLEAN bAll   = Nfa.MatchAll(pNonPagedText, cchLen, ResAll, 4, &ulCount);
+        Nfa.Clear();
+        BOOLEAN bAfterClear = Nfa.MatchFirst(pNonPagedText, cchLen, &ResFirst);
+        KeLowerIrql(oldIrql);
+
+        ExFreePoolWithTag(pNonPagedText, TEST_POOL__TAG);
+
+        return (bFirst && bAll && ulCount == 2UL && !bAfterClear) ? TRUE : FALSE;
+    };
+
+    if (!RunModeAtDispatch(TRUE) || !RunModeAtDispatch(FALSE)) [[unlikely]]
+    {
+        LOG_ERR("[NFA_TEST] [!] FAIL: DISPATCH_LEVEL IRQL Execution & Clear Contract\n");
+        return FALSE;
+    }
+
+    LOG_INFO("[NFA_TEST] [+] PASS: DISPATCH_LEVEL IRQL Execution & Clear Contract\n");
+#endif
+    return TRUE;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunCharHighBitCorrectnessTest
+// Validates 8-bit signed CHAR safety for high-bit bytes (0x80..0xFF) across prefilter,
+// digraph, NextLut, SwarFilter, Radix, dynamic Word-0 skip, and SWAR case-folding
+// isolation (verifying 0xE1/0xFA never fold to 0xC1/0xDA or alias ASCII 'a'/'z').
+// -------------------------------------------------------------------------------------
+BOOLEAN RunCharHighBitCorrectnessTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    CHAR*            pBufA   = static_cast<CHAR*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap, TEST_POOL__TAG));
+    CHAR*            pBufB   = static_cast<CHAR*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap, TEST_POOL__TAG));
+
+    if (pBufA == NULL || pBufB == NULL) [[unlikely]]
+    {
+        if (pBufB != NULL) ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+        if (pBufA != NULL) ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    // 1. Leading-'?' 128-Bit Prefilter with 0x80..0xFF (hex escapes split to avoid C++ greed)
+    {
+        static const PATTERN_RULE<CHAR> Rules[] =
+        {
+            { "?\xFF" "abc", 0, 0 },
+            { "?\x80" "def", 0, 1 }
+        };
+        static const MATCH_EXPECTATION<CHAR> Cases[] =
+        {
+            { "x\xFF" "abc", 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CHAR High-Bit Prefilter 0xFF Match" },
+            { "x\x80" "def", 0, FALSE, 1, (1UL << 1), 8, 1UL,      "CHAR High-Bit Prefilter 0x80 Match" },
+            { "x\x7F" "abc", 0, FALSE, 0, 0,          8, MAXULONG, "CHAR High-Bit Prefilter 0x7F Miss" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(Rules, RTL_NUMBER_OF(Rules), Cases, RTL_NUMBER_OF(Cases), TRUE,
+                                                     "CHAR High-Bit Leading-? Prefilter");
+    }
+
+    // 2. Root '*' Digraph, NextLut, SwarFilter, Radix & Dynamic Word-0 with High-Bit Bytes
+    if (bOk)
+    {
+        BuildRepeatedPrefixString(pBufA, kBufCap, 'q', 70, "\xE9\xFC_ok");
+        BuildRepeatedPrefixString(pBufB, kBufCap, 'q', 70, "\xE9\xFD_ok");
+        static const PATTERN_RULE<CHAR> DigraphRules[] = { { "*\xE9\xFC_ok", 0, 0 } };
+        const MATCH_EXPECTATION<CHAR>   DigraphCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CHAR High-Bit Digraph Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "CHAR High-Bit Digraph Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(DigraphRules, 1, DigraphCases, 2, TRUE, "CHAR High-Bit Digraph");
+
+        BuildRepeatedPrefixString(pBufA, kBufCap, 'q', 70, "\xFF" "c\xFF\xFF" "b");
+        BuildRepeatedPrefixString(pBufB, kBufCap, 'q', 70, "\xFF" "c");
+        static const PATTERN_RULE<CHAR> NextLutRules[] =
+        {
+            { "*\xFF" "a", 0, 0 },
+            { "*\xFF" "b", 0, 1 }
+        };
+        const MATCH_EXPECTATION<CHAR> NextLutCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "CHAR High-Bit NextLut Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "CHAR High-Bit NextLut Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(NextLutRules, 2, NextLutCases, 2, TRUE, "CHAR High-Bit NextLut");
+
+        BuildRepeatedPrefixString(pBufA, kBufCap, 'q', 70, "\xFF" "delta");
+        BuildRepeatedPrefixString(pBufB, kBufCap, 'q', 70, "\xFE" "delta");
+        static const PATTERN_RULE<CHAR> SwarRules[] =
+        {
+            { "*\x80" "alpha", 0, 0 },
+            { "*\xC0" "beta",  0, 1 },
+            { "*\xE0gamma",    0, 2 },
+            { "*\xFF" "delta", 0, 3 }
+        };
+        const MATCH_EXPECTATION<CHAR> SwarCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 3), 8, 3UL,      "CHAR High-Bit SwarFilter Match" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "CHAR High-Bit SwarFilter Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(SwarRules, 4, SwarCases, 2, TRUE, "CHAR High-Bit SwarFilter");
+
+        // Radix & Dynamic Word-0 Skip containing 0x80, 0xFE, 0xFF
+        static const PATTERN_RULE<CHAR> RadixRules[] =
+        {
+            { "a_radix_\x80\xFE\xFF_0123456789", 0, 0 },
+            { "b_radix_\x80\xFE\xFF_0123456789", 0, 1 }
+        };
+        static const MATCH_EXPECTATION<CHAR> RadixCases[] =
+        {
+            { "A_RADIX_\x80\xFE\xFF_0123456789", 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CHAR High-Bit Radix Match" },
+            { "A_RADIX_\x80\xFD\xFF_0123456789", 0, FALSE, 0, 0,          8, MAXULONG, "CHAR High-Bit Radix Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(RadixRules, 2, RadixCases, 2, TRUE, "CHAR High-Bit Radix");
+
+        size_t cch = BuildRepeatedPrefixString(pBufA, kBufCap, 'q', 70, "\x80start_");
+        BuildRepeatedPrefixString(pBufA + cch, kBufCap - cch, 'x', 70, "\xFE\xFF_end");
+        static const PATTERN_RULE<CHAR> DynRules[] =
+        {
+            { "*\x80start*\xFE\xFF_end", 0, 0 },
+            { "*\x80start*other",        0, 1 }
+        };
+        const MATCH_EXPECTATION<CHAR> DynCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "CHAR High-Bit Dynamic Word-0 Match" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(DynRules, 2, DynCases, 1, TRUE, "CHAR High-Bit Dynamic Word-0 Skip");
+    }
+
+    // 3. SWAR Case-Folding Isolation for High-Bit Bytes (0xE1/0xC1, 0xFA/0xDA, 0xE0/0xFB + Mixed Quad)
+    if (bOk)
+    {
+        static const PATTERN_RULE<CHAR> IsoRules[] =
+        {
+            { "\xE1\xE1\xE1\xE1\xE1\xE1\xE1\xE1", 0, 0 }, // 'a' | 0x80
+            { "\xFA\xFA\xFA\xFA\xFA\xFA\xFA\xFA", 0, 1 }, // 'z' | 0x80
+            { "\xE0\xFB\xE0\xFB\xE0\xFB\xE0\xFB", 0, 2 }, // '`'/'{' | 0x80
+            { "a\xE1" "bcdefg",                   0, 3 }  // Mixed ASCII + high-bit 8-byte quad
+        };
+        static const MATCH_EXPECTATION<CHAR> IsoCases[] =
+        {
+            { "\xE1\xE1\xE1\xE1\xE1\xE1\xE1\xE1", 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CHAR 0xE1 Exact Match" },
+            { "\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1", 0, FALSE, 0, 0,          8, MAXULONG, "CHAR 0xE1 Must Not Fold To 0xC1" },
+            { "aaaaaaaa",                         0, FALSE, 0, 0,          8, MAXULONG, "CHAR 0xE1 Must Not Alias 'a'" },
+            { "AAAAAAAA",                         0, FALSE, 0, 0,          8, MAXULONG, "CHAR 0xE1 Must Not Alias 'A'" },
+            { "\xFA\xFA\xFA\xFA\xFA\xFA\xFA\xFA", 0, FALSE, 1, (1UL << 1), 8, 1UL,      "CHAR 0xFA Exact Match" },
+            { "\xDA\xDA\xDA\xDA\xDA\xDA\xDA\xDA", 0, FALSE, 0, 0,          8, MAXULONG, "CHAR 0xFA Must Not Fold To 0xDA" },
+            { "\xE0\xFB\xE0\xFB\xE0\xFB\xE0\xFB", 0, FALSE, 1, (1UL << 2), 8, 2UL,      "CHAR 0xE0/0xFB Boundary Match" },
+            { "\xC0\xDB\xC0\xDB\xC0\xDB\xC0\xDB", 0, FALSE, 0, 0,          8, MAXULONG, "CHAR 0xE0/0xFB Must Not Fold" },
+            { "A\xE1" "BCDEFG",                   0, FALSE, 1, (1UL << 3), 8, 3UL,      "CHAR Mixed ASCII + High-Bit Quad Folds ASCII Only" },
+            { "A\xC1" "BCDEFG",                   0, FALSE, 0, 0,          8, MAXULONG, "CHAR Mixed Quad Must Not Fold 0xE1 -> 0xC1" }
+        };
+
+        bOk = bOk && RunRuleSetCorrectnessTest<CHAR>(IsoRules, RTL_NUMBER_OF(IsoRules), IsoCases, RTL_NUMBER_OF(IsoCases), TRUE,
+                                                     "CHAR High-Bit SWAR Case-Folding Isolation");
+    }
+
+    ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+    return bOk;
+}
+
+// -------------------------------------------------------------------------------------
+// Test Function: RunWcharExtendedCorrectnessTest
+// Validates 16-bit WCHAR non-ASCII behavior across root prefix, Radix, digraph (including
+// 3-char overlapping), NextLut, dual-broadcast, dynamic Word-0 over CJK, U+017F SwarFilter,
+// low-byte aliasing decoys (CI & CS), broader BMP scripts, U+FFFF, fullwidth slashes,
+// NFC vs NFD, and UTF-16 surrogates under 16-bit code-unit semantics.
+// -------------------------------------------------------------------------------------
+BOOLEAN RunWcharExtendedCorrectnessTest()
+{
+    PAGED_CODE();
+
+    if (ReadAcquire(&g_lAbortTests) != 0) [[unlikely]]
+    {
+        return FALSE;
+    }
+
+    constexpr size_t kBufCap = 256;
+    WCHAR*           pBufA   = static_cast<WCHAR*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(WCHAR), TEST_POOL__TAG));
+    WCHAR*           pBufB   = static_cast<WCHAR*>(ExAllocatePool2(POOL_FLAG_PAGED, kBufCap * sizeof(WCHAR), TEST_POOL__TAG));
+
+    if (pBufA == NULL || pBufB == NULL) [[unlikely]]
+    {
+        if (pBufB != NULL) ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+        if (pBufA != NULL) ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+        return FALSE;
+    }
+
+    BOOLEAN bOk = TRUE;
+
+    // 1. Non-ASCII WCHAR Across Remaining SWAR / Radix Fast Paths (gated on active NLS table)
+    if (RtlUpcaseUnicodeChar(0x00E9) == 0x00C9 &&
+        RtlUpcaseUnicodeChar(0x00FC) == 0x00DC &&
+        RtlUpcaseUnicodeChar(0x00F1) == 0x00D1)
+    {
+        // Long (>= 32 wchars) shared root literal prefix (55 wchars -> unaligned tail ends on U+00F1)
+        static const PATTERN_RULE<WCHAR> RootRules[] =
+        {
+            { L"prefix_\u00E9_0123456789_abcdefghijklmnop_\u00FC_0123456789_end_\u00F1*", 0, 0 }
+        };
+        static const MATCH_EXPECTATION<WCHAR> RootCases[] =
+        {
+            { L"PREFIX_\u00C9_0123456789_ABCDEFGHIJKLMNOP_\u00DC_0123456789_END_\u00D1_tail", 0, FALSE, 1, (1UL << 0), 8, 0UL,      "WCHAR Non-ASCII Root Prefix Hit" },
+            { L"PREFIX_\u00C9_0123456789_ABCDEFGHIJKLMNOP_\u00DC_0123456789_END_\u00E9_tail", 0, FALSE, 0, 0,          8, MAXULONG, "WCHAR Non-ASCII Root Prefix Unaligned Tail Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(RootRules, 1, RootCases, 2, TRUE, "WCHAR Non-ASCII Shared Root Prefix");
+
+        // Mid-Trie Radix Chain
+        static const PATTERN_RULE<WCHAR> RadixRules[] =
+        {
+            { L"a_radix_\u00E9_0123456789_abcdefghijklmnop_\u00FC_end", 0, 0 },
+            { L"b_other_\u00E9_0123456789_abcdefghijklmnop_\u00FC_end", 0, 1 }
+        };
+        static const MATCH_EXPECTATION<WCHAR> RadixCases[] =
+        {
+            { L"A_RADIX_\u00C9_0123456789_ABCDEFGHIJKLMNOP_\u00DC_END", 0, FALSE, 1, (1UL << 0), 8, 0UL,      "WCHAR Non-ASCII Radix Hit" },
+            { L"A_RADIX_\u00C9_0123456789_ABCDEFGHIJKLMNOP_\u00E9_END", 0, FALSE, 0, 0,          8, MAXULONG, "WCHAR Non-ASCII Radix Tail Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(RadixRules, 2, RadixCases, 2, TRUE, "WCHAR Non-ASCII Mid-Trie Radix");
+
+        // Root '*' Digraph Non-ASCII Positions (2nd char, both chars, and 3-char overlapping recovery)
+        if (bOk)
+        {
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"a\u00E9_ok");
+            static const PATTERN_RULE<WCHAR> Dig2Rules[] = { { L"*A\u00C9_ok", 0, 0 } };
+            const MATCH_EXPECTATION<WCHAR>   Dig2Cases[] = { { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Digraph Non-ASCII 2nd Char" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(Dig2Rules, 1, Dig2Cases, 1, TRUE, "WCHAR Digraph Non-ASCII 2nd Char");
+
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"\u00E9\u00FC_ok");
+            static const PATTERN_RULE<WCHAR> DigBothRules[] = { { L"*\u00C9\u00DC_ok", 0, 0 } };
+            const MATCH_EXPECTATION<WCHAR>   DigBothCases[] = { { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Digraph Both Non-ASCII" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(DigBothRules, 1, DigBothCases, 1, TRUE, "WCHAR Digraph Both Non-ASCII");
+
+            // Three U+00E9 chars force overlap failure at [50,51] and recovery at [51,52]
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"\u00E9\u00E9\u00E9b");
+            static const PATTERN_RULE<WCHAR> DigOvlRules[] = { { L"*\u00C9\u00C9B", 0, 0 } };
+            const MATCH_EXPECTATION<WCHAR>   DigOvlCases[] = { { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Digraph Overlapping Non-ASCII" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(DigOvlRules, 1, DigOvlCases, 1, TRUE, "WCHAR Digraph Overlapping Non-ASCII");
+        }
+
+        // NextLut with Non-ASCII 1st or 2nd Char
+        if (bOk)
+        {
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"\u00C9c\u00E9\u00E9B");
+            BuildRepeatedPrefixString(pBufB, kBufCap, L'q', 50, L"\u00C9c");
+            static const PATTERN_RULE<WCHAR> Lut1Rules[] = { { L"*\u00E9a", 0, 0 }, { L"*\u00E9b", 0, 1 } };
+            const MATCH_EXPECTATION<WCHAR>   Lut1Cases[] =
+            {
+                { pBufA, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "NextLut Non-ASCII 1st Char Hit" },
+                { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "NextLut Non-ASCII 1st Char Miss" }
+            };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(Lut1Rules, 2, Lut1Cases, 2, TRUE, "WCHAR NextLut Non-ASCII 1st Char");
+
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"axaa\u00C9");
+            BuildRepeatedPrefixString(pBufB, kBufCap, L'q', 50, L"a\u00FC");
+            static const PATTERN_RULE<WCHAR> Lut2Rules[] = { { L"*a\u00E9", 0, 0 }, { L"*ab", 0, 1 } };
+            const MATCH_EXPECTATION<WCHAR>   Lut2Cases[] =
+            {
+                { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "NextLut Non-ASCII 2nd Char Hit" },
+                { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "NextLut Non-ASCII 2nd Char Miss" }
+            };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(Lut2Rules, 2, Lut2Cases, 2, TRUE, "WCHAR NextLut Non-ASCII 2nd Char");
+        }
+
+        // Dual-Exit Broadcast & Dynamic Word-0 Skip over CJK Gap
+        if (bOk)
+        {
+            BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"\u00DC_END");
+            BuildRepeatedPrefixString(pBufB, kBufCap, L'q', 50, L"\u00F1_END");
+            static const PATTERN_RULE<WCHAR> DualRules[] = { { L"*\u00E9_end", 0, 0 }, { L"*\u00FC_end", 0, 1 } };
+            const MATCH_EXPECTATION<WCHAR>   DualCases[] =
+            {
+                { pBufA, 0, FALSE, 1, (1UL << 1), 8, 1UL,      "DualBroadcast Non-ASCII Hit" },
+                { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "DualBroadcast Non-ASCII Miss" }
+            };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(DualRules, 2, DualCases, 2, TRUE, "WCHAR DualBroadcast Non-ASCII");
+
+            size_t cch = BuildRepeatedPrefixString(pBufA, kBufCap, L'q', 50, L"start_");
+            BuildRepeatedPrefixString(pBufA + cch, kBufCap - cch, static_cast<WCHAR>(0x4E2D), 80, L"\u00C9_final");
+            static const PATTERN_RULE<WCHAR> DynRules[] = { { L"*start*\u00E9_final", 0, 0 }, { L"*start*other", 0, 1 } };
+            const MATCH_EXPECTATION<WCHAR>   DynCases[] = { { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Dynamic Word-0 Over CJK Gap" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(DynRules, 2, DynCases, 1, TRUE, "WCHAR Dynamic Word-0 Non-ASCII Over CJK");
+        }
+    }
+
+    // 2. Unconditional Case-Sensitive Non-ASCII & CJK SwarFilter
+    if (bOk)
+    {
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"caf\u00E9.txt", L"caf\u00C9.txt", 0, FALSE, FALSE, "WCHAR CS Non-ASCII Case Mismatch");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"caf\u00E9.txt", L"caf\u00E9.txt", 0, TRUE,  FALSE, "WCHAR CS Non-ASCII Exact Match");
+
+        BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<WCHAR>(0x4E2D), 70, L"gamma");
+        BuildRepeatedPrefixString(pBufB, kBufCap, static_cast<WCHAR>(0x4E2D), 70, L"GAMMA");
+        static const PATTERN_RULE<WCHAR> CjkRules[] =
+        {
+            { L"*alpha", 0, 0 },
+            { L"*beta",  0, 1 },
+            { L"*gamma", 0, 2 }
+        };
+        const MATCH_EXPECTATION<WCHAR> CjkCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 2), 8, 2UL,      "WCHAR CS CJK SwarFilter Hit" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "WCHAR CS CJK SwarFilter Case Miss" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(CjkRules, 3, CjkCases, 2, FALSE, "WCHAR CS CJK SwarFilter");
+    }
+
+    // 3. U+017F (Long-S -> 'S') in Multi-Exit SwarFilter (gated on OS NLS table)
+    if (bOk && RtlUpcaseUnicodeChar(0x017F) == L'S')
+    {
+        BuildRepeatedPrefixString(pBufA, kBufCap, L'x', 40, L"\u017Fystem_end");
+        static const PATTERN_RULE<WCHAR> LongSRules[] =
+        {
+            { L"*alpha",      0, 0 },
+            { L"*beta",       0, 1 },
+            { L"*gamma",      0, 2 },
+            { L"*system_end", 0, 3 }
+        };
+        const MATCH_EXPECTATION<WCHAR> LongSCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 3), 8, 3UL, "WCHAR Long-S Multi-Exit SwarFilter Hit" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(LongSRules, 4, LongSCases, 1, TRUE, "WCHAR Long-S (U+017F) SwarFilter");
+    }
+
+    // 4. Low-Byte Aliasing Decoys (0x0161 / 0x8061 vs 'a'=0x0061, 0x0174 vs 't'=0x0074) in CI & CS
+    if (bOk)
+    {
+        static const PATTERN_RULE<WCHAR> AliasRules[] = { { L"*target_0123456789_end", 0, 0 } };
+
+        // CI: uppercase target matches; 0x0161/0x8061 never alias 'a'/'A', 0x0174 never aliases 't'/'T'
+        BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<WCHAR>(0x0174), 70, L"TARGET_0123456789_END");
+        BuildRepeatedPrefixString(pBufB, kBufCap, static_cast<WCHAR>(0x8061), 70, L"T\u0161RGET_0123456789_END");
+        const MATCH_EXPECTATION<WCHAR> AliasCiCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "WCHAR Low-Byte Decoy CI Hit Past 0x0174" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "WCHAR Low-Byte Decoy CI Rejects 0x0161 For 'a'" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(AliasRules, 1, AliasCiCases, 2, TRUE, "WCHAR Low-Byte Aliasing Decoys (CI)");
+
+        // CS: lowercase target matches; lowercase with 0x0161 fails specifically on 0x0161 != 'a'
+        BuildRepeatedPrefixString(pBufA, kBufCap, static_cast<WCHAR>(0x0174), 70, L"target_0123456789_end");
+        BuildRepeatedPrefixString(pBufB, kBufCap, static_cast<WCHAR>(0x8061), 70, L"t\u0161rget_0123456789_end");
+        const MATCH_EXPECTATION<WCHAR> AliasCsCases[] =
+        {
+            { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL,      "WCHAR Low-Byte Decoy CS Hit Past 0x0174" },
+            { pBufB, 0, FALSE, 0, 0,          8, MAXULONG, "WCHAR Low-Byte Decoy CS Rejects 0x0161 For 'a'" }
+        };
+        bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(AliasRules, 1, AliasCsCases, 2, FALSE, "WCHAR Low-Byte Aliasing Decoys (CS)");
+
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"x\u0161bc", L"?abc", 0, FALSE, TRUE,  "WCHAR Low-Byte Decoy Leading-? Prefilter (CI)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"x\u0161bc", L"?abc", 0, FALSE, FALSE, "WCHAR Low-Byte Decoy Leading-? Prefilter (CS)");
+    }
+
+    // 5. Broader BMP Scripts, CJK Count, U+FFFF, Fullwidth Slashes & NFC vs NFD
+    if (bOk)
+    {
+        if (RtlUpcaseUnicodeChar(0x00FC) == 0x00DC && RtlUpcaseUnicodeChar(0x00F1) == 0x00D1 && RtlUpcaseUnicodeChar(0x00FF) == 0x0178)
+        {
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"m\u00FCnchen_\u00F1_\u00FF.log", L"M\u00DCnchen_\u00D1_\u0178.LOG", 0, TRUE,  TRUE,  "WCHAR BMP Latin-1 + U+00FF<->U+0178 (CI)");
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"m\u00FCnchen_\u00F1_\u00FF.log", L"m\u00DCnchen_\u00D1_\u0178.log", 0, FALSE, FALSE, "WCHAR BMP Latin-1 + U+00FF<->U+0178 (CS)");
+        }
+
+        if (RtlUpcaseUnicodeChar(0x043F) == 0x041F && RtlUpcaseUnicodeChar(0x0442) == 0x0422)
+        {
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\u043F\u0440\u0438\u0432\u0435\u0442", L"\u041F\u0420\u0418\u0412\u0415\u0422", 0, TRUE,  TRUE,  "WCHAR BMP Cyrillic (CI)");
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\u043F\u0440\u0438\u0432\u0435\u0442", L"\u041F\u0420\u0418\u0412\u0415\u0422", 0, FALSE, FALSE, "WCHAR BMP Cyrillic (CS)");
+        }
+
+        if (RtlUpcaseUnicodeChar(0x03C3) == 0x03A3)
+        {
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\u03C3", L"\u03A3", 0, TRUE, TRUE, "WCHAR BMP Greek Sigma (CI)");
+        }
+
+        if (RtlUpcaseUnicodeChar(0xFF41) == 0xFF21 && RtlUpcaseUnicodeChar(0xFF43) == 0xFF23)
+        {
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\uFF41\uFF42\uFF43_FILE", L"\uFF21\uFF22\uFF23_file", 0, TRUE, TRUE, "WCHAR BMP Fullwidth Latin (CI)");
+        }
+
+        if (RtlUpcaseUnicodeChar(0xAB70) == 0x13A0)
+        {
+            bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\uAB70_TEST", L"\u13A0_test", 0, TRUE, TRUE, "WCHAR BMP Cherokee Distant Delta (CI)");
+        }
+
+        // Unconditional BMP checks (portable across KM and UM stubs)
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\u4E2D\u6587.txt", L"??.txt",  0, TRUE,  TRUE, "WCHAR CJK Wildcard Count (Match)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\u4E2D\u6587.txt", L"???.txt", 0, FALSE, TRUE, "WCHAR CJK Wildcard Count (Miss)");
+
+        static const WCHAR szNonCharPat[] = { L'a', static_cast<WCHAR>(0xFFFF), L'b', L'\0' };
+        static const WCHAR szNonCharTxt[] = { L'A', static_cast<WCHAR>(0xFFFF), L'B', L'\0' };
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(szNonCharTxt, szNonCharPat, 0, TRUE, TRUE, "WCHAR U+FFFF Noncharacter Sentinel Safety");
+
+        // Fullwidth slashes use ASCII filename so SCOPE_PATH_SEGMENT test runs unconditionally in UM & KM
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"dir\\\uFF0F\uFF3C\\file.txt", L"dir\\*\\FILE.TXT", 1, TRUE,  TRUE, "WCHAR Fullwidth Slashes Allowed In PathSegment");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"cafe\u0301",                  L"caf\u00E9",        0, FALSE, TRUE, "WCHAR NFC vs NFD Non-Normalization");
+    }
+
+    // 6. UTF-16 Surrogates (0xD800..0xDFFF) under 16-Bit WCHAR Code-Unit Semantics
+    if (bOk)
+    {
+        static const WCHAR szRevPat[]  = { L'a', static_cast<WCHAR>(0xDFFF), static_cast<WCHAR>(0xD800), L'z', L'\0' };
+        static const WCHAR szRevTxt[]  = { L'A', static_cast<WCHAR>(0xDFFF), static_cast<WCHAR>(0xD800), L'Z', L'\0' };
+        static const WCHAR szLonePat[] = { L'a', static_cast<WCHAR>(0xD800), L'_', static_cast<WCHAR>(0xDFFF), L'z', L'\0' };
+        static const WCHAR szLoneTxt[] = { L'A', static_cast<WCHAR>(0xD800), L'_', static_cast<WCHAR>(0xDFFF), L'Z', L'\0' };
+        static const WCHAR szTrunc[]   = { L'a', static_cast<WCHAR>(0xD83D), L'\0' };
+
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(szRevTxt,  szRevPat,  0, TRUE,  TRUE,  "WCHAR Reversed Unpaired Surrogates (CI)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(szRevPat,  szRevPat,  0, TRUE,  FALSE, "WCHAR Reversed Unpaired Surrogates (CS)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(szLoneTxt, szLonePat, 0, TRUE,  TRUE,  "WCHAR Separated Lone Surrogates (CI)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(szTrunc,   L"a?",     0, TRUE,  TRUE,  "WCHAR Truncated High Surrogate At EOF");
+
+        // KmWildcardNfa uses 16-bit WCHAR code-unit semantics (matching NTFS / RtlUpcaseUnicodeChar)
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\U0001F600", L"??", 0, TRUE,  TRUE, "WCHAR Surrogate Pair Matches ?? (16-Bit Code Units)");
+        bOk = bOk && RunSingleCorrectnessTest<WCHAR>(L"\U0001F600", L"?",  0, FALSE, TRUE, "WCHAR Surrogate Pair Rejects ? (16-Bit Code Units)");
+
+        // Valid surrogate pair {0xD83D, 0xDE00} straddling WCHAR quad boundaries (3,4), (7,8), (15,16)
+        static const size_t              kStraddleOffsets[] = { 3, 7, 15 };
+        static const PATTERN_RULE<WCHAR> SurrRules[]        = { { L"*\U0001F600", 0, 0 } };
+        static const PATTERN_RULE<WCHAR> SurrSwarRules[]    =
+        {
+            { L"*alpha",     0, 0 },
+            { L"*beta",      0, 1 },
+            { L"*gamma",     0, 2 },
+            { L"*omega_end", 0, 3 }
+        };
+
+        for (ULONG s = 0; s < RTL_NUMBER_OF(kStraddleOffsets) && bOk; s++)
+        {
+            size_t cchPad = kStraddleOffsets[s];
+
+            // Exact EOF match at lengths 5, 9, 17 for L"*\U0001F600"
+            for (size_t k = 0; k < cchPad; k++) pBufA[k] = L'x';
+            pBufA[cchPad]     = static_cast<WCHAR>(0xD83D);
+            pBufA[cchPad + 1] = static_cast<WCHAR>(0xDE00);
+            pBufA[cchPad + 2] = L'\0';
+
+            const MATCH_EXPECTATION<WCHAR> SurrCases[] = { { pBufA, 0, FALSE, 1, (1UL << 0), 8, 0UL, "Surrogate Pair Quad-Boundary Match" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(SurrRules, 1, SurrCases, 1, TRUE, "WCHAR Surrogate Pair Quad Boundary");
+
+            // Pair straddling quad boundary followed by L"OMEGA_END" in SwarFilter
+            RtlCopyMemory(pBufA + cchPad + 2, L"OMEGA_END", 10 * sizeof(WCHAR));
+            const MATCH_EXPECTATION<WCHAR> SwarCases[] = { { pBufA, 0, FALSE, 1, (1UL << 3), 8, 3UL, "Surrogate Pair Quad-Boundary SwarFilter Skip" } };
+            bOk = bOk && RunRuleSetCorrectnessTest<WCHAR>(SurrSwarRules, 4, SwarCases, 1, TRUE, "WCHAR Surrogate Pair SwarFilter Skip");
+        }
+    }
+
+    ExFreePoolWithTag(pBufB, TEST_POOL__TAG);
+    ExFreePoolWithTag(pBufA, TEST_POOL__TAG);
+    return bOk;
+}
+
+
+// -------------------------------------------------------------------------------------
 // Macros dynamically wrapping string literals based on the character type (CHAR vs WCHAR)
 // -------------------------------------------------------------------------------------
 #define WIDEN_STRING(x) L##x
@@ -1194,9 +3635,10 @@ BOOLEAN RunLargeScaleHierarchyCorrectnessTest()
     } \
     { \
         static const PATTERN_RULE<CharType> kCombinedRules[] = { \
-            { STR("?|*abc"),           0, 0 }, { STR("?|?abc"), 0, 1 }, { STR("?|abc"), 0, 2 }, \
-            { STR("?|"),               0, 3 }, { STR("??"),     0, 4 }, \
-            { STR("anchor_long_path"), 0, 5 }, { STR("*.exe"),  0, 6 } \
+            { STR("?|*abc"),           0, 0 }, { STR("?|?abc"),   0, 1 }, { STR("?|abc"), 0, 2 }, \
+            { STR("?|"),               0, 3 }, { STR("??"),       0, 4 }, \
+            { STR("anchor_long_path"), 0, 5 }, { STR("*.exe"),    0, 6 }, \
+            { STR("?||*foo"),          0, 7 }, { STR("?|||*bar"), 0, 8 } \
         }; \
         static const MATCH_EXPECTATION<CharType> kCombinedCases[] = { \
             { STR("x*abc"),            0, FALSE, 1, (1UL << 0),              8, 0UL,      "Escaped * After Leading ?" }, \
@@ -1207,6 +3649,11 @@ BOOLEAN RunLargeScaleHierarchyCorrectnessTest()
             { STR("abc"),              0, FALSE, 0, 0,                       8, MAXULONG, "Pure ?? Longer Input Reject" }, \
             { STR("anchor_long_path"), 0, FALSE, 1, (1UL << 5),              8, 5UL,      "Anchored Match" }, \
             { STR("app.exe"),          0, FALSE, 1, (1UL << 6),              8, 6UL,      "Star Sub-Engine Match With Primary pMatchStartReqs != NULL" }, \
+            { STR("a|FOO"),            0, FALSE, 1, (1UL << 7),              8, 7UL,      "Compound ?||*foo Empty * Match" }, \
+            { STR("a|xyzFOO"),         0, FALSE, 1, (1UL << 7),              8, 7UL,      "Compound ?||*foo Wildcard * Match" }, \
+            { STR("|foo"),             0, FALSE, 0, 0,                       8, MAXULONG, "Compound ?||*foo Requires Leading ?" }, \
+            { STR("a|*BAR"),           0, FALSE, 1, (1UL << 8),              8, 8UL,      "Compound ?|||*bar Literal |* Match" }, \
+            { STR("a|xyzbar"),         0, FALSE, 0, 0,                       8, MAXULONG, "Compound ?|||*bar Rejects Non-*" }, \
             { NULL,                    0, TRUE,  0, 0,                       8, MAXULONG, "(NULL, 0) Reject" } \
         }; \
         CheckTest(RunRuleSetCorrectnessTest<CharType>(kCombinedRules, RTL_NUMBER_OF(kCombinedRules), kCombinedCases, RTL_NUMBER_OF(kCombinedCases), TRUE, "Escapes After ?")); \
@@ -1300,7 +3747,200 @@ BOOLEAN RunLargeScaleHierarchyCorrectnessTest()
         }; \
         CheckTest(RunRuleSetCorrectnessTest<CharType>(kRadixRules, RTL_NUMBER_OF(kRadixRules), kRadixCases, RTL_NUMBER_OF(kRadixCases), TRUE, "Radix + Accept Sibling + Multi-Segment ?")); \
         CheckTest(RunLargeScaleHierarchyCorrectnessTest<CharType>()); \
-    }
+    }\
+    { \
+        static const PATTERN_RULE<CharType> kCsNextLutRules[] = { \
+            { STR("*.exe"), 0, 0 }, { STR("*.dll"), 0, 1 }, { STR("*.sys"), 0, 2 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kCsNextLutCases[] = { \
+            { STR("01234567.x.y.DLL_pad"), 0, FALSE, 0, 0,          8, MAXULONG, "CS NextLut Rejects Uppercase .DLL In SWAR Loop" }, \
+            { STR("01234567.x.y.dll"),     0, FALSE, 1, (1UL << 1), 8, 1UL,      "CS NextLut Matches Exact Lowercase .dll" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kCsNextLutRules, RTL_NUMBER_OF(kCsNextLutRules), kCsNextLutCases, RTL_NUMBER_OF(kCsNextLutCases), FALSE, "16-Byte Next-Char LUT Skipping (CS)")); \
+        static const PATTERN_RULE<CharType> kCsSwarFiltRules[] = { \
+            { STR("*alpha*"), 0, 0 }, { STR("*beta*"), 0, 1 }, { STR("*gamma*"), 0, 2 }, { STR("*delta*"), 0, 3 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kCsSwarFiltCases[] = { \
+            { STR("0123456789abcdef_GAMMA_tail"), 0, FALSE, 0, 0,          8, MAXULONG, "CS SwarFilter Rejects Uppercase GAMMA" }, \
+            { STR("0123456789abcdef_gamma_tail"), 0, FALSE, 1, (1UL << 2), 8, 2UL,      "CS SwarFilter Matches Exact gamma" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kCsSwarFiltRules, RTL_NUMBER_OF(kCsSwarFiltRules), kCsSwarFiltCases, RTL_NUMBER_OF(kCsSwarFiltCases), FALSE, "3+ Leading-* Parallel SWAR Filter (CS)")); \
+        static const PATTERN_RULE<CharType> kCsPrefilterRules[] = { \
+            { STR("?Windows\\System32\\*.dll"), 1, 0 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kCsPrefilterCases[] = { \
+            { STR("Xwindows\\System32\\a.dll"), 0, FALSE, 0, 0,          8, MAXULONG, "CS 128-Bit Prefilter Rejects Lowercase 'w'" }, \
+            { STR("XWindows\\SYSTEM32\\a.dll"), 0, FALSE, 0, 0,          8, MAXULONG, "CS Shared Root Prefix Rejects Uppercase SYSTEM32" }, \
+            { STR("XWindows\\System32\\a.DLL"), 0, FALSE, 0, 0,          8, MAXULONG, "CS Tail Rejects Uppercase .DLL" }, \
+            { STR("XWindows\\System32\\a.dll"), 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CS Leading-? Prefilter + Root Prefix Match" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kCsPrefilterRules, 1, kCsPrefilterCases, RTL_NUMBER_OF(kCsPrefilterCases), FALSE, "Leading-? 128-Bit Prefilter & Root Prefix (CS)")); \
+        static const PATTERN_RULE<CharType> kCsRadixRules[] = { \
+            { STR("foobarbaz123456"), 0, 0 }, { STR("fooxxxxxxxxxxxx"), 0, 1 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kCsRadixCases[] = { \
+            { STR("foobARBAZ123456"), 0, FALSE, 0, 0,          8, MAXULONG, "CS Radix Rejects Case Inside SWAR Quad" }, \
+            { STR("foobarbaZ123456"), 0, FALSE, 0, 0,          8, MAXULONG, "CS Radix Rejects Case Inside SWAR Tail" }, \
+            { STR("FOOBARBAZ123456"), 0, FALSE, 0, 0,          8, MAXULONG, "CS Radix Rejects Case At Trie Root" }, \
+            { STR("foobarbaz123456"), 0, FALSE, 1, (1UL << 0), 8, 0UL,      "CS Radix Exact Match" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kCsRadixRules, 2, kCsRadixCases, RTL_NUMBER_OF(kCsRadixCases), FALSE, "Deterministic Radix Chain (CS)")); \
+    } \
+    { \
+        static const PATTERN_RULE<CharType> kMixedScopeRules[] = { \
+            { STR("a*b"), 0, 0 }, { STR("a*b"), 1, 1 }, \
+            { STR("c?d"), 0, 2 }, { STR("c?d"), 1, 3 }, \
+            { STR("p*"),  1, 4 }, { STR("p_0123456789\\abcdefghijkl_end"), 0, 5 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kMixedScopeCases[] = { \
+            { STR("axxb"),                           0, FALSE, 2, (1UL << 0) | (1UL << 1), 8, MAXULONG, "Mixed Scope a*b Matches Both" }, \
+            { STR("ax\\xb"),                         0, FALSE, 1, (1UL << 0),              8, 0UL,      "Mixed Scope a*b Slash Allows Default Only" }, \
+            { STR("cxd"),                            0, FALSE, 2, (1UL << 2) | (1UL << 3), 8, MAXULONG, "Mixed Scope c?d Matches Both" }, \
+            { STR("c\\d"),                           0, FALSE, 1, (1UL << 2),              8, 2UL,      "Mixed Scope c?d Slash Allows Default Only" }, \
+            { STR("p_0123456789\\abcdefghijkl_end"), 0, FALSE, 1, (1UL << 5),              8, 5UL,      "Post-Separator Checkpoint Restart Matches Literal Chain Only" }, \
+            { STR("p_0123456789\\abcdefghijkl_enX"), 0, FALSE, 0, 0,                       8, MAXULONG, "Post-Separator Checkpoint Restart Rejects Tail Mismatch" }, \
+            { STR("p_0123456789"),                   0, FALSE, 1, (1UL << 4),              8, 4UL,      "PathSeg p* Matches Clean Segment" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kMixedScopeRules, RTL_NUMBER_OF(kMixedScopeRules), kMixedScopeCases, RTL_NUMBER_OF(kMixedScopeCases), TRUE, "Mixed Scope Trie Separation & Post-Slash Restart")); \
+        static const PATTERN_RULE<CharType> kMultiDepthSegRules[] = { \
+            { STR("?x"), 1, 0 }, { STR("???foo"), 1, 1 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kMultiDepthSegCases[] = { \
+            { STR("abcfoo"),  0, FALSE, 1, (1UL << 1), 8, 1UL,      "Multi-Depth PathSeg Clean Match" }, \
+            { STR("a\\cfoo"), 0, FALSE, 0, 0,          8, MAXULONG, "Multi-Depth PathSeg Slash At Index 1" }, \
+            { STR("ab\\foo"), 0, FALSE, 0, 0,          8, MAXULONG, "Multi-Depth PathSeg Slash At Index 2" }, \
+            { STR("\\x"),     0, FALSE, 0, 0,          8, MAXULONG, "Multi-Depth PathSeg Slash At Index 0" }, \
+            { STR("ax"),      0, FALSE, 1, (1UL << 0), 8, 0UL,      "Multi-Depth PathSeg Depth-1 Match" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kMultiDepthSegRules, 2, kMultiDepthSegCases, RTL_NUMBER_OF(kMultiDepthSegCases), TRUE, "Multi-Depth Leading-? PathSegment Offset > 0")); \
+    } \
+    { \
+        static const PATTERN_RULE<CharType> kLeadEscPartRules[] = { \
+            { STR("|*foo"), 0, 0 }, { STR("|?foo"), 0, 1 }, { STR("||*bar"), 0, 2 }, \
+            { STR("*baz"),  0, 3 }, { STR("exact_0123456789"), 0, 4 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kLeadEscPartCases[] = { \
+            { STR("*FOO"),             0, FALSE, 1, (1UL << 0), 8, 0UL,      "Escaped Leading |*foo Match" }, \
+            { STR("x*foo"),            0, FALSE, 0, 0,          8, MAXULONG, "Escaped Leading |*foo Anchored Reject" }, \
+            { STR("foo"),              0, FALSE, 0, 0,          8, MAXULONG, "Escaped Leading |*foo Missing *" }, \
+            { STR("?FOO"),             0, FALSE, 1, (1UL << 1), 8, 1UL,      "Escaped Leading |?foo Match" }, \
+            { STR("afoo"),             0, FALSE, 0, 0,          8, MAXULONG, "Escaped Leading |?foo Not Stripped As ?" }, \
+            { STR("|bar"),             0, FALSE, 1, (1UL << 2), 8, 2UL,      "Escaped Leading ||*bar Empty *" }, \
+            { STR("|xyzBAR"),          0, FALSE, 1, (1UL << 2), 8, 2UL,      "Escaped Leading ||*bar Wildcard *" }, \
+            { STR("x|bar"),            0, FALSE, 0, 0,          8, MAXULONG, "Escaped Leading ||*bar Anchored Reject" }, \
+            { STR("bar"),              0, FALSE, 0, 0,          8, MAXULONG, "Escaped Leading ||*bar Missing |" }, \
+            { STR("xxxBAZ"),           0, FALSE, 1, (1UL << 3), 8, 3UL,      "Partitioned *baz Match" }, \
+            { STR("EXACT_0123456789"), 0, FALSE, 1, (1UL << 4), 8, 4UL,      "Anchored Exact Match" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kLeadEscPartRules, RTL_NUMBER_OF(kLeadEscPartRules), kLeadEscPartCases, RTL_NUMBER_OF(kLeadEscPartCases), TRUE, "Leading Escaped Wildcards Under Partitioning")); \
+        static const PATTERN_RULE<CharType> kOverlapEscRules[] = { \
+            { STR("a*b"), 0, 0 }, { STR("a|*b"), 0, 1 }, { STR("a?b"), 0, 2 }, { STR("a|?b"), 0, 3 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kOverlapEscCases[] = { \
+            { STR("a*b"),  0, FALSE, 3, (1UL << 0) | (1UL << 1) | (1UL << 2), 8, MAXULONG, "Overlap Escaped a*b" }, \
+            { STR("a?b"),  0, FALSE, 3, (1UL << 0) | (1UL << 2) | (1UL << 3), 8, MAXULONG, "Overlap Escaped a?b" }, \
+            { STR("axb"),  0, FALSE, 2, (1UL << 0) | (1UL << 2),              8, MAXULONG, "Overlap Escaped axb" }, \
+            { STR("axxb"), 0, FALSE, 1, (1UL << 0),                           8, 0UL,      "Overlap Escaped axxb" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kOverlapEscRules, 4, kOverlapEscCases, 4, TRUE, "Overlapping Escaped vs Unescaped Trie Separation")); \
+        static const PATTERN_RULE<CharType> kEscPathSegRules[] = { \
+            { STR("dir\\|*_*"), 1, 0 }, { STR("a|?b?c"), 1, 1 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kEscPathSegCases[] = { \
+            { STR("dir\\*_file.txt"),      0, FALSE, 1, (1UL << 0), 8, 0UL,      "Escaped * + PathSeg Match" }, \
+            { STR("dir\\x_file.txt"),      0, FALSE, 0, 0,          8, MAXULONG, "Escaped * Requires Literal *" }, \
+            { STR("dir\\*_sub\\file.txt"), 0, FALSE, 0, 0,          8, MAXULONG, "Escaped * + PathSeg Trailing * Blocks Slash" }, \
+            { STR("a?bxc"),                0, FALSE, 1, (1UL << 1), 8, 1UL,      "Escaped ? + PathSeg Match" }, \
+            { STR("a?b\\c"),               0, FALSE, 0, 0,          8, MAXULONG, "Escaped ? + PathSeg Live ? Blocks Slash" }, \
+            { STR("axbxc"),                0, FALSE, 0, 0,          8, MAXULONG, "Escaped ? Requires Literal ?" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kEscPathSegRules, 2, kEscPathSegCases, RTL_NUMBER_OF(kEscPathSegCases), TRUE, "Escaped Wildcards + SCOPE_PATH_SEGMENT")); \
+    } \
+    { \
+        static const PATTERN_RULE<CharType> kEmptyRadixRules[] = { \
+            { STR(""), 0, 0 }, { STR("a_radix_0123456789_end"), 0, 1 }, { STR("b_radix_0123456789_end"), 0, 2 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kEmptyRadixCases[] = { \
+            { STR(""),                         0, FALSE, 1, (1UL << 0), 8, 0UL,      "Empty Pattern Coexists With Radix" }, \
+            { STR("A_RADIX_0123456789_END"),   0, FALSE, 1, (1UL << 1), 8, 1UL,      "Radix Match With Empty Sibling" }, \
+            { STR("a"),                        0, FALSE, 0, 0,          8, MAXULONG, "Radix Truncated At Length 1" }, \
+            { STR("a_radix_01234567"),         0, FALSE, 0, 0,          8, MAXULONG, "Radix Truncated Mid-Chain" }, \
+            { STR("a_radix_0123456789_end_x"), 0, FALSE, 0, 0,          8, MAXULONG, "Radix Extra Trailing Char" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kEmptyRadixRules, 3, kEmptyRadixCases, RTL_NUMBER_OF(kEmptyRadixCases), TRUE, "Empty Pattern + Radix Truncated Inputs")); \
+        static const PATTERN_RULE<CharType> kNestedRadixRules[] = { \
+            { STR("a_segment_01234567"),                  0, 0 }, \
+            { STR("a_segment_01234567X_tail_0123456789"), 0, 1 }, \
+            { STR("a_segment_01234567Y_tail_0123456789"), 0, 2 }, \
+            { STR("b_star_prefix_0123456789*"),           0, 3 }, \
+            { STR("c_star_prefix_0123456789*"),           0, 4 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kNestedRadixCases[] = { \
+            { STR("a_segment_01234567"),                      0, FALSE, 1, (1UL << 0), 8, 0UL,      "Nested Radix Outer Exact Match" }, \
+            { STR("a_segment_01234567X_tail_0123456789"),     0, FALSE, 1, (1UL << 1), 8, 1UL,      "Nested Radix Inner X Match" }, \
+            { STR("a_segment_01234567Y_tail_0123456789"),     0, FALSE, 1, (1UL << 2), 8, 2UL,      "Nested Radix Inner Y Match" }, \
+            { STR("a_segment_01234567x"),                     0, FALSE, 0, 0,          8, MAXULONG, "Nested Radix Truncated After Branch Char" }, \
+            { STR("a_segment_01234567z"),                     0, FALSE, 0, 0,          8, MAXULONG, "Nested Radix Unmatched Branch Char" }, \
+            { STR("b_star_prefix_0123456789"),                0, FALSE, 1, (1UL << 3), 8, 3UL,      "Radix + Trailing * Exact Boundary" }, \
+            { STR("b_star_prefix_0123456789_trailing_data"),  0, FALSE, 1, (1UL << 3), 8, 3UL,      "Radix + Trailing * Perm-Accept Early Exit" }, \
+            { STR("b_star_prefix_012345678"),                 0, FALSE, 0, 0,          8, MAXULONG, "Radix + Trailing * 1-Char Short Miss" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kNestedRadixRules, RTL_NUMBER_OF(kNestedRadixRules), kNestedRadixCases, RTL_NUMBER_OF(kNestedRadixCases), TRUE, "Nested Radix Chains + Trailing-*")); \
+        static const PATTERN_RULE<CharType> kMidSoleAnyRadixRules[] = { \
+            { STR("a?radix_chain_0123456789_end"), 0, 0 }, { STR("b?other_chain_0123456789_end"), 0, 1 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kMidSoleAnyRadixCases[] = { \
+            { STR("a9RADIX_CHAIN_0123456789_END"), 0, FALSE, 1, (1UL << 0), 8, 0UL,      "Mid-Trie Sole-? Radix Match" }, \
+            { STR("aRADIX_CHAIN_0123456789_END"),  0, FALSE, 0, 0,          8, MAXULONG, "Mid-Trie Sole-? Radix Missing Char" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kMidSoleAnyRadixRules, 2, kMidSoleAnyRadixCases, 2, TRUE, "Mid-Trie Sole-? Radix (No Root Prefix)")); \
+    } \
+    { \
+        static const PATTERN_RULE<CharType> kExact8DepthRules[] = { \
+            { STR("?tag_1"), 0, 0 }, { STR("??tag_2"), 0, 1 }, { STR("???tag_3"), 0, 2 }, { STR("????tag_4"), 0, 3 }, \
+            { STR("?????tag_5"), 0, 4 }, { STR("??????tag_6"), 0, 5 }, { STR("???????tag_7"), 0, 6 }, { STR("????????tag_8"), 0, 7 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kExact8DepthCases[] = { \
+            { STR("xtag_1"),         0, FALSE, 1, (1UL << 0), 8, 0UL,      "Exact 8-Depth Cap Depth 1" }, \
+            { STR("xxxxxxxxTAG_8"),  0, FALSE, 1, (1UL << 7), 8, 7UL,      "Exact 8-Depth Cap Depth 8" }, \
+            { STR("xxxxxxxtag_8"),   0, FALSE, 0, 0,          8, MAXULONG, "Exact 8-Depth Cap Length Mismatch" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kExact8DepthRules, RTL_NUMBER_OF(kExact8DepthRules), kExact8DepthCases, RTL_NUMBER_OF(kExact8DepthCases), TRUE, "Leading-? Stripping At Exact Cap (8 Depths)")); \
+        static const PATTERN_RULE<CharType> kPostStripPrefixRules[] = { \
+            { STR("?abcdefghij_1"), 0, 0 }, { STR("??abcdefghij_2"), 0, 1 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kPostStripPrefixCases[] = { \
+            { STR("Xabcdefghij_1"),  0, FALSE, 1, (1UL << 0), 8, 0UL,      "Post-Strip Shared Root Prefix Depth 1" }, \
+            { STR("XYabcdefghij_2"), 0, FALSE, 1, (1UL << 1), 8, 1UL,      "Post-Strip Shared Root Prefix Depth 2" }, \
+            { STR("abcdefghij_1"),   0, FALSE, 0, 0,          8, MAXULONG, "Post-Strip Shared Root Prefix Offset 0 Reject" }, \
+            { STR("Xabcdefghij_2"),  0, FALSE, 0, 0,          8, MAXULONG, "Post-Strip pMatchStartReqs Cross-Start Reject" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kPostStripPrefixRules, 2, kPostStripPrefixCases, RTL_NUMBER_OF(kPostStripPrefixCases), TRUE, "Post-Strip Shared Root Literal Prefix")); \
+        static const PATTERN_RULE<CharType> kTripleMixedRules[] = { \
+            { STR(""), 0, 0 }, { STR("abc"), 0, 1 }, { STR("?bc"), 0, 2 }, \
+            { STR("??c"), 0, 3 }, { STR("*c"), 0, 4 }, { STR("?perm_star_*"), 0, 5 } \
+        }; \
+        static const MATCH_EXPECTATION<CharType> kTripleMixedCases[] = { \
+            { STR(""),                0, FALSE, 1, (1UL << 0),                                       8, 0UL,      "Triple-Mixed Empty Match" }, \
+            { STR("abc"),             0, FALSE, 4, (1UL << 1) | (1UL << 2) | (1UL << 3) | (1UL << 4), 8, MAXULONG, "Triple-Mixed All 4 Match" }, \
+            { STR("abc"),             0, FALSE, 4, (1UL << 1) | (1UL << 2) | (1UL << 3) | (1UL << 4), 2, MAXULONG, "Triple-Mixed Truncated MatchAll Cap=2" }, \
+            { STR("perm_star_tail"),  0, FALSE, 0, 0,                                                8, MAXULONG, "Triple-Mixed Perm-Accept Cross-Start Isolation" }, \
+            { STR("Xperm_star_tail"), 0, FALSE, 1, (1UL << 5),                                       8, 5UL,      "Triple-Mixed Depth-1 Perm-Accept Match" } \
+        }; \
+        CheckTest(RunRuleSetCorrectnessTest<CharType>(kTripleMixedRules, RTL_NUMBER_OF(kTripleMixedRules), kTripleMixedCases, RTL_NUMBER_OF(kTripleMixedCases), TRUE, "Triple-Mixed Partitioning + Stripping + Truncation")); \
+    } \
+    CheckTest(RunPathSegmentLongSwarGuardsTest<CharType>()); \
+    CheckTest(RunEscapeLongSwarDecoyTest<CharType>()); \
+    CheckTest(RunDynamicStarCacheExtendedTest<CharType>()); \
+    CheckTest(RunRadixOverflowTargetsTest<CharType>()); \
+    CheckTest(RunLeadingAnyCap63And64Test<CharType>()); \
+    CheckTest(RunExactTierBoundaryParityTest<CharType>()); \
+    CheckTest(RunSwarLengthsAndRedosTest<CharType>()); \
+    CheckTest(RunApiContractAndBoundariesTest<CharType>()); \
+    CheckTest(RunPathBMultiThreadStressTest<CharType>()); \
+    CheckTest(RunDifferentialFuzzOracleTest<CharType>()); \
+    CheckTest(RunUnalignedBufferOffsetTest<CharType>()); \
+    CheckTest(RunDispatchLevelContractTest<CharType>());
 
 // -------------------------------------------------------------------------------------
 // Master macro preventing code duplication for exhaustive correctness validation
@@ -1358,6 +3998,36 @@ BOOLEAN RunLargeScaleHierarchyCorrectnessTest()
     CheckTest(RunClearLifecycleTest<CharType>(STR("flush.txt"), STR("flush.txt"), TRUE)); \
     CheckTest(RunMultiPatternCorrectnessTest<CharType>(STR("*.txt"), STR("file.txt"), STR("file.txt"), TRUE)); \
     CheckTest(RunMatchAllSeveralPatternsTest<CharType>(STR("*.txt"), STR("test.*"), STR("*.log"), STR("te*xt"), STR("test.txt"), TRUE)); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a_z_test"), STR("A_Z_TEST"), 0, FALSE, FALSE, "SWAR CS Boundary ('a' and 'z')")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("`a{z`a{z"), STR("`A{Z`A{Z"), 0, FALSE, FALSE, "SWAR CS Adjacent Exclusion ('`' and '{')")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abcdefgh"), STR("ABCDEFGH"), 0, FALSE, FALSE, "SWAR CS Full Block Mismatch")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("A*B"), STR("a|*b"), 0, FALSE, FALSE, "Escape Character CS Mismatch")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a*b"), STR("a|*b"), 0, TRUE, FALSE, "Escape Character CS Match")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("C:\\Temp\\file.txt"), STR("C:\\*\\file.txt"), 1, TRUE, TRUE, "PathSegment Single Segment Match")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("C:\\\\file.txt"), STR("C:\\*\\file.txt"), 1, TRUE, TRUE, "PathSegment Empty Segment Match")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("C:\\Temp\\test.txt"), STR("C:\\*\\*.txt"), 1, TRUE, TRUE, "PathSegment Single Segment With Ext Match")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("axb"), STR("a?b"), 1, TRUE, TRUE, "PathSegment Single Any (?) Non-Separator Match")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a/b"), STR("a?b"), 1, TRUE, TRUE, "PathSegment Forward Slash Allowed By ?")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a/b"), STR("a*b"), 1, TRUE, TRUE, "PathSegment Forward Slash Allowed By *")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a|b"), STR("a||*b"), 0, TRUE, TRUE, "Escape Grammar (a||*b Empty *)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a|xyzb"), STR("a||*b"), 0, TRUE, TRUE, "Escape Grammar (a||*b Multi *)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a*b"), STR("a||*b"), 0, FALSE, TRUE, "Escape Grammar (a||*b Missing |)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a|xb"), STR("a||?b"), 0, TRUE, TRUE, "Escape Grammar (a||?b Match)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("a|b"), STR("a||?b"), 0, FALSE, TRUE, "Escape Grammar (a||?b Missing Char)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("|"), STR("|"), 0, TRUE, TRUE, "Escape Grammar (Single Dangling | Match)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR(""), STR("|"), 0, FALSE, TRUE, "Escape Grammar (Single Dangling | Empty Miss)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("||"), STR("|||"), 0, TRUE, TRUE, "Escape Grammar (Triple ||| -> ||)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("||"), STR("||||"), 0, TRUE, TRUE, "Escape Grammar (Quad |||| -> ||)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("|||"), STR("||||"), 0, FALSE, TRUE, "Escape Grammar (Quad |||| Rejects |||)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abc*"), STR("*|*"), 0, TRUE, TRUE, "Escape Grammar (*|* Live + Escaped * Match)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abc"), STR("*|*"), 0, FALSE, TRUE, "Escape Grammar (*|* Must Not Collapse)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("*abc"), STR("|**"), 0, TRUE, TRUE, "Escape Grammar (|** Escaped + Live * Match)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abc"), STR("|**"), 0, FALSE, TRUE, "Escape Grammar (|** Requires Leading Literal *)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("**"), STR("|*|*"), 0, TRUE, TRUE, "Escape Grammar (|*|* Literal ** Match)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("*"), STR("|*|*"), 0, FALSE, TRUE, "Escape Grammar (|*|* Rejects Single *)")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abc"), STR("abc*abc"), 0, FALSE, TRUE, "Prefix/Tail Overlap Rejects Short abc")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abcabc"), STR("abc*abc"), 0, TRUE, TRUE, "Prefix/Tail Overlap Matches abcabc")); \
+    CheckTest(RunSingleCorrectnessTest<CharType>(STR("abc_middle_abc"), STR("abc*abc"), 0, TRUE, TRUE, "Prefix/Tail Overlap Matches Middle Gap")); \
     EXECUTE_OPTIMIZATION_CORRECTNESS_SUITE(CharType, STR);
 
 // -------------------------------------------------------------------------------------
@@ -1385,9 +4055,11 @@ VOID RunAllCorrectnessTests()
     LOG_INFO("\n[NFA_TEST] --- Correctness Tests [WCHAR] ---\n");
     EXECUTE_CORRECTNESS_SUITE(WCHAR, WIDEN_STRING);
     CheckTest(RunWcharNonAsciiPrefilterTest());
+    CheckTest(RunWcharExtendedCorrectnessTest());
 
     LOG_INFO("\n[NFA_TEST] --- Correctness Tests [CHAR] ---\n");
     EXECUTE_CORRECTNESS_SUITE(CHAR, NARROW_STRING);
+    CheckTest(RunCharHighBitCorrectnessTest());
 
     if (ulFailed == 0) [[likely]]
     {
@@ -2372,8 +5044,7 @@ VOID ExecutePerformanceTiers(_Inout_ ULONG&      ulPassed,
 // -------------------------------------------------------------------------------------
 // Orchestrates all performance test tiers for both char strings.
 // -------------------------------------------------------------------------------------
-VOID
-RunAllPerformanceTests()
+VOID RunAllPerformanceTests()
 {
     PAGED_CODE();
 
